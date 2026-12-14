@@ -12,6 +12,7 @@ import { MessageNotice } from './appNotice';
 import { ThemeSelector } from './components/ThemeSelector';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  ArrowLeftRight,
   Bot,
   Check,
   ChevronsUpDown,
@@ -47,6 +48,7 @@ import { AgentsPage } from './pages/AgentsPage';
 import { EasyModePage } from './pages/EasyModePage';
 import { UsageRecordsPage } from './pages/UsageRecordsPage';
 import { RoutingPage } from './pages/routing/RoutingPage';
+import { ModelMappingsPage } from './pages/ModelMappingsPage';
 import { PluginsPage } from './pages/PluginsPage';
 import { PluginResourcePage } from './pages/PluginResourcePage';
 import { PluginNavChildren, PluginNavToggle } from './components/SidebarPluginNav';
@@ -124,6 +126,12 @@ const pages = [
     labelKey: 'app.nav.routing',
     icon: GitBranch,
     component: RoutingPage,
+  },
+  {
+    id: 'model-mappings',
+    labelKey: 'app.nav.modelMappings',
+    icon: ArrowLeftRight,
+    component: ModelMappingsPage,
   },
   {
     id: 'versions',

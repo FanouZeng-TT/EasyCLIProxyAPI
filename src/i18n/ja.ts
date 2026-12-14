@@ -1,4 +1,5 @@
 import { routingJa } from './locales/routing';
+import { modelMappingsJa } from './locales/modelMappings';
 import type { MessageKey } from './locales/zh-CN';
 import { easyModeJa } from './easyMode';
 import { homeJa } from './home';
@@ -7,6 +8,7 @@ import { themeDiyJa } from './themeDiy';
 
 export const jaOverrides = {
   ...routingJa,
+  ...modelMappingsJa,
   ...themeDiyJa,
   'app.window.minimize': '最小化',
   'app.window.maximize': '最大化',

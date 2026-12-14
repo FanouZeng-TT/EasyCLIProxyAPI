@@ -1,5 +1,5 @@
 const alwaysAvailablePages = new Set(['easy', 'home', 'versions', 'config', 'usage-records', 'agents']);
-const coreRequiredPages = new Set(['routing']);
+const coreRequiredPages = new Set(['routing', 'model-mappings']);
 
 export function isAlwaysAvailablePage(pageId: string) {
   return alwaysAvailablePages.has(pageId);

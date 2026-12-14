@@ -1,4 +1,5 @@
 import { routingEn } from './routing';
+import { modelMappingsEn } from './modelMappings';
 import type { MessageKey } from './zh-CN';
 import { easyModeEn } from '../easyMode';
 import { homeEn } from '../home';
@@ -7,6 +8,7 @@ import { themeDiyEn } from '../themeDiy';
 
 export const en: Record<MessageKey, string> = {
   ...routingEn,
+  ...modelMappingsEn,
   ...themeDiyEn,
   'app.window.minimize': 'Minimize',
   'app.window.maximize': 'Maximize',
