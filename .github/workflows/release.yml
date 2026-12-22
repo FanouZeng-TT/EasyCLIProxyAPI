@@ -123,7 +123,7 @@ jobs:
             display_os: Darwin
             arch: amd64
             suffix: dmg
-          - runner: macos-15
+          - runner: macos-14
             os: darwin
             display_os: Darwin
             arch: aarch64
