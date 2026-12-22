@@ -1,37 +1,28 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  areMappingConfigsEqual,
   areMappingsEqual,
-  flattenModelMappingGroups,
-  groupModelMappings,
+  normalizeMappingThinking,
   normalizeMappingsForSave,
-  splitLogicalNameTokens,
+  validateModelMappingConfig,
   validateModelMappings,
 } from '../src/services/modelMappings';
 
 describe('modelMappings service helpers', () => {
-  test('groups multiple logical names sharing the same target and enabled state and flattens back', () => {
-    const flat = [
-      { name: 'opus', target: 'provider-a/model-pro', enabled: true },
-      { name: 'sonnet', target: 'provider-a/model-pro', enabled: true },
-      { name: 'haiku', target: 'provider-b/model-fast', enabled: true },
-      { name: 'fable', target: 'provider-a/model-pro', enabled: false },
-    ];
-    const groups = groupModelMappings(flat);
-    expect(groups).toEqual([
-      { names: ['opus', 'sonnet'], target: 'provider-a/model-pro', enabled: true },
-      { names: ['haiku'], target: 'provider-b/model-fast', enabled: true },
-      { names: ['fable'], target: 'provider-a/model-pro', enabled: false },
-    ]);
-    expect(flattenModelMappingGroups(groups)).toEqual(flat);
-  });
+  test('normalizes 1-to-1 mappings and thinking depth values', () => {
+    expect(normalizeMappingThinking('')).toBe('');
+    expect(normalizeMappingThinking('inherit')).toBe('');
+    expect(normalizeMappingThinking(' HIGH ')).toBe('high');
+    expect(normalizeMappingThinking('unknown')).toBe('');
 
-  test('splits multi-name input tokens by commas, spaces, semicolons, and newlines', () => {
-    expect(splitLogicalNameTokens('opus, sonnet，haiku; subagent-explore\nfable')).toEqual([
-      'opus',
-      'sonnet',
-      'haiku',
-      'subagent-explore',
-      'fable',
+    const normalized = normalizeMappingsForSave([
+      { name: ' opus ', target: ' trae_gpt-6.1-sol ', enabled: true, thinking: 'high' },
+      { name: ' sonnet ', target: ' claude-sonnet-4-6 ', enabled: true, thinking: '' },
+      { name: ' ', target: ' ', enabled: true },
+    ]);
+    expect(normalized).toEqual([
+      { name: 'opus', target: 'trae_gpt-6.1-sol', enabled: true, thinking: 'high' },
+      { name: 'sonnet', target: 'claude-sonnet-4-6', enabled: true },
     ]);
   });
 
@@ -49,13 +40,13 @@ describe('modelMappings service helpers', () => {
       { name: 'bad name', target: 'a', enabled: true },
     ])?.code).toBe('invalid-name');
 
-    expect(validateModelMappings(flattenModelMappingGroups([
-      { names: [], target: 'a', enabled: true },
-    ]))?.code).toBe('empty-name');
+    expect(validateModelMappings([
+      { name: '', target: 'a', enabled: true },
+    ])?.code).toBe('empty-name');
 
-    expect(validateModelMappings(flattenModelMappingGroups([
-      { names: ['opus', 'sonnet'], target: '', enabled: true },
-    ]))?.code).toBe('empty-target');
+    expect(validateModelMappings([
+      { name: 'opus', target: '', enabled: true },
+    ])?.code).toBe('empty-target');
 
     expect(validateModelMappings([
       { name: 'a', target: 'b', enabled: true },
@@ -63,15 +54,42 @@ describe('modelMappings service helpers', () => {
     ])?.code).toBe('cycle');
   });
 
-  test('ignores disabled entries for cycle detection and compares equality cleanly', () => {
+  test('blocks enabling expose-only mode when no active mapping exists', () => {
+    expect(validateModelMappingConfig({
+      exposeOnlyMappedModels: true,
+      mappings: [],
+    })?.code).toBe('expose-only-empty');
+
+    expect(validateModelMappingConfig({
+      exposeOnlyMappedModels: true,
+      mappings: [{ name: 'opus', target: 'claude-opus-4-6', enabled: false }],
+    })?.code).toBe('expose-only-empty');
+
+    expect(validateModelMappingConfig({
+      exposeOnlyMappedModels: true,
+      mappings: [{ name: 'opus', target: 'claude-opus-4-6', enabled: true, thinking: 'high' }],
+    })).toBeNull();
+  });
+
+  test('ignores disabled entries for cycle detection and compares config equality cleanly', () => {
     expect(validateModelMappings([
       { name: 'a', target: 'b', enabled: true },
       { name: 'b', target: 'a', enabled: false },
     ])).toBeNull();
 
     expect(areMappingsEqual(
-      [{ name: ' opus ', target: ' model-b ', enabled: true }],
-      normalizeMappingsForSave([{ name: 'opus', target: 'model-b', enabled: true }]),
+      [{ name: ' opus ', target: ' model-b ', enabled: true, thinking: 'high' }],
+      normalizeMappingsForSave([{ name: 'opus', target: 'model-b', enabled: true, thinking: 'high' }]),
     )).toBe(true);
+
+    expect(areMappingConfigsEqual(
+      { exposeOnlyMappedModels: false, mappings: [{ name: 'opus', target: 'm1', enabled: true }] },
+      { exposeOnlyMappedModels: true, mappings: [{ name: 'opus', target: 'm1', enabled: true }] },
+    )).toBe(false);
+
+    expect(areMappingConfigsEqual(
+      { exposeOnlyMappedModels: false, mappings: [{ name: 'opus', target: 'm1', enabled: true, thinking: 'low' }] },
+      { exposeOnlyMappedModels: false, mappings: [{ name: 'opus', target: 'm1', enabled: true, thinking: 'high' }] },
+    )).toBe(false);
   });
 });

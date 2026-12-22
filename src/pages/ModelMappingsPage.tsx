@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -9,82 +9,72 @@ import {
   RotateCcw,
   Save,
   Trash2,
-  X,
 } from 'lucide-react';
 import { MessageNotice } from '../appNotice';
 import { AgentModelPicker } from '../components/AgentModelPicker';
 import { EmptyState } from '../components/EmptyState';
+import { Select } from '../components/Select';
 import { Switch } from '../components/Switch';
 import { useI18n } from '../i18n';
 import { APP_NAVIGATION_REQUEST_EVENT, type AppNavigationRequest } from '../navigation';
-import type { ModelOption } from '../services/modelService';
 import {
-  areMappingsEqual,
-  flattenModelMappingGroups,
-  groupModelMappings,
+  areMappingConfigsEqual,
+  MODEL_MAPPING_THINKING_OPTIONS,
+  normalizeMappingThinking,
   readAvailableTargetModels,
-  readGlobalModelMappings,
-  saveGlobalModelMappings,
-  splitLogicalNameTokens,
-  validateModelMappings,
+  readGlobalModelMappingConfig,
+  saveGlobalModelMappingConfig,
+  validateModelMappingConfig,
   type GlobalModelMapping,
-  type ModelMappingGroup,
+  type GlobalModelMappingConfig,
+  type ModelMappingThinking,
   type ModelMappingValidationError,
+  type TargetModelOption,
 } from '../services/modelMappings';
 import './ModelMappingsPage.css';
 
 type MappingDraftRow = {
   id: string;
-  names: string[];
-  pendingInput: string;
+  name: string;
   target: string;
+  thinking: ModelMappingThinking;
   enabled: boolean;
+  displayName?: string;
 };
 
 let nextRowCounter = 1;
-const createRowId = () => `global-mapping-group-${nextRowCounter++}`;
+const createRowId = () => `global-mapping-row-${nextRowCounter++}`;
 
 function toDraftRows(mappings: GlobalModelMapping[]): MappingDraftRow[] {
-  return groupModelMappings(mappings).map((group) => ({
+  return mappings.map((item) => ({
     id: createRowId(),
-    names: [...group.names],
-    pendingInput: '',
-    target: group.target,
-    enabled: group.enabled,
+    name: item.name,
+    target: item.target,
+    thinking: normalizeMappingThinking(item.thinking),
+    enabled: item.enabled,
+    ...(item.displayName ? { displayName: item.displayName } : {}),
   }));
 }
 
-function effectiveGroupFromRow(row: MappingDraftRow): ModelMappingGroup {
-  const names = [...row.names];
-  const pendingTokens = splitLogicalNameTokens(row.pendingInput);
-  for (const token of pendingTokens) {
-    if (!names.some((existing) => existing.toLowerCase() === token.toLowerCase())) {
-      names.push(token);
-    }
-  }
-  return {
-    names,
+function toMappingsFromRows(rows: MappingDraftRow[]): GlobalModelMapping[] {
+  return rows.map((row) => ({
+    name: row.name,
     target: row.target,
     enabled: row.enabled,
-  };
-}
-
-function appendUniqueNames(current: string[], tokens: string[]): string[] {
-  if (tokens.length === 0) return current;
-  const next = [...current];
-  for (const token of tokens) {
-    if (!next.some((existing) => existing.toLowerCase() === token.toLowerCase())) {
-      next.push(token);
-    }
-  }
-  return next;
+    ...(row.displayName ? { displayName: row.displayName } : {}),
+    ...(row.thinking ? { thinking: row.thinking } : {}),
+  }));
 }
 
 export function ModelMappingsPage() {
   const { t } = useI18n();
-  const [savedMappings, setSavedMappings] = useState<GlobalModelMapping[]>([]);
+  const [savedConfig, setSavedConfig] = useState<GlobalModelMappingConfig>({
+    exposeOnlyMappedModels: false,
+    mappings: [],
+  });
+  const [exposeOnlyMappedModels, setExposeOnlyMappedModels] = useState(false);
   const [rows, setRows] = useState<MappingDraftRow[]>([]);
-  const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
+  const [availableModels, setAvailableModels] = useState<TargetModelOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -92,31 +82,42 @@ export function ModelMappingsPage() {
   const [notice, setNotice] = useState('');
   const [copiedName, setCopiedName] = useState('');
 
-  const draftMappings = useMemo(
-    () => flattenModelMappingGroups(rows.map(effectiveGroupFromRow)),
-    [rows],
+  const draftConfig = useMemo<GlobalModelMappingConfig>(
+    () => ({
+      exposeOnlyMappedModels,
+      mappings: toMappingsFromRows(rows),
+    }),
+    [exposeOnlyMappedModels, rows],
   );
   const dirty = useMemo(
-    () => !areMappingsEqual(savedMappings, draftMappings),
-    [savedMappings, draftMappings],
+    () => !areMappingConfigsEqual(savedConfig, draftConfig),
+    [savedConfig, draftConfig],
   );
   const validationError = useMemo(
-    () => validateModelMappings(draftMappings),
-    [draftMappings],
+    () => validateModelMappingConfig(draftConfig),
+    [draftConfig],
   );
   const activeCount = useMemo(
-    () => draftMappings.filter((item) => item.enabled && item.name && item.target).length,
-    [draftMappings],
+    () => draftConfig.mappings.filter((item) => item.enabled && item.name.trim() && item.target.trim()).length,
+    [draftConfig.mappings],
   );
 
   const baseTargetModels = useMemo(() => {
-    const mappedNames = new Set(savedMappings.map((item) => item.name.trim().toLowerCase()));
+    const mappedNames = new Set(savedConfig.mappings.map((item) => item.name.trim().toLowerCase()));
     return availableModels.filter((model) => {
       const lower = model.name.trim().toLowerCase();
       if (!mappedNames.has(lower)) return true;
       return !(model.alias && model.alias.includes(' → '));
     });
-  }, [availableModels, savedMappings]);
+  }, [availableModels, savedConfig.mappings]);
+
+  const targetModelByKey = useMemo(() => {
+    const map = new Map<string, TargetModelOption>();
+    for (const model of baseTargetModels) {
+      map.set(model.name.trim().toLowerCase(), model);
+    }
+    return map;
+  }, [baseTargetModels]);
 
   const formatValidationError = useCallback((err: ModelMappingValidationError | null): string => {
     if (!err) return '';
@@ -133,12 +134,55 @@ export function ModelMappingsPage() {
         return t('modelMappings.validation.duplicateName', { name: err.name });
       case 'cycle':
         return t('modelMappings.validation.cycle', { name: err.name });
+      case 'expose-only-empty':
+        return t('modelMappings.validation.exposeOnlyEmpty');
     }
   }, [t]);
 
-  const applyLoadedMappings = useCallback((nextMappings: GlobalModelMapping[]) => {
-    setSavedMappings(nextMappings);
-    setRows(toDraftRows(nextMappings));
+  const thinkingOptionLabel = useCallback((value: ModelMappingThinking): string => {
+    switch (value) {
+      case '':
+        return t('modelMappings.thinking.inherit');
+      case 'none':
+        return t('modelMappings.thinking.none');
+      case 'minimal':
+        return t('modelMappings.thinking.minimal');
+      case 'low':
+        return t('modelMappings.thinking.low');
+      case 'medium':
+        return t('modelMappings.thinking.medium');
+      case 'high':
+        return t('modelMappings.thinking.high');
+      case 'xhigh':
+        return t('modelMappings.thinking.xhigh');
+      case 'max':
+        return t('modelMappings.thinking.max');
+      case 'auto':
+        return 'auto';
+    }
+  }, [t]);
+
+  const targetThinkingHint = useCallback((target: string): string => {
+    const trimmed = target.trim();
+    if (!trimmed) return '';
+    const info = targetModelByKey.get(trimmed.toLowerCase());
+    const support = info?.thinking;
+    if (support?.levels && support.levels.length > 0) {
+      return t('modelMappings.thinking.hintLevels', { levels: support.levels.join(' / ') });
+    }
+    if (support && ((support.min ?? 0) > 0 || (support.max ?? 0) > 0)) {
+      return t('modelMappings.thinking.hintBudget', {
+        min: support.min ?? 0,
+        max: support.max ?? 0,
+      });
+    }
+    return t('modelMappings.thinking.hintPassthrough');
+  }, [t, targetModelByKey]);
+
+  const applyLoadedConfig = useCallback((nextConfig: GlobalModelMappingConfig) => {
+    setSavedConfig(nextConfig);
+    setExposeOnlyMappedModels(nextConfig.exposeOnlyMappedModels);
+    setRows(toDraftRows(nextConfig.mappings));
   }, []);
 
   const refreshModels = useCallback(async () => {
@@ -158,18 +202,18 @@ export function ModelMappingsPage() {
     setError('');
     setNotice('');
     try {
-      const [mappings, models] = await Promise.all([
-        readGlobalModelMappings(),
+      const [config, models] = await Promise.all([
+        readGlobalModelMappingConfig(),
         readAvailableTargetModels(),
       ]);
-      applyLoadedMappings(mappings);
+      applyLoadedConfig(config);
       setAvailableModels(models);
     } catch (requestError) {
       setError(String(requestError));
     } finally {
       setLoading(false);
     }
-  }, [applyLoadedMappings]);
+  }, [applyLoadedConfig]);
 
   useEffect(() => {
     void loadAll();
@@ -209,62 +253,6 @@ export function ModelMappingsPage() {
     }
   }, []);
 
-  const commitRowInput = useCallback((rowId: string, rawText?: string) => {
-    setNotice('');
-    setError('');
-    setRows((prev) => prev.map((item) => {
-      if (item.id !== rowId) return item;
-      const source = rawText ?? item.pendingInput;
-      const tokens = splitLogicalNameTokens(source);
-      if (tokens.length === 0) {
-        return item.pendingInput ? { ...item, pendingInput: '' } : item;
-      }
-      return {
-        ...item,
-        names: appendUniqueNames(item.names, tokens),
-        pendingInput: '',
-      };
-    }));
-  }, []);
-
-  const handleTagKeyDown = useCallback((row: MappingDraftRow, event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
-    if (event.key === 'Enter' || event.key === ',' || event.key === '，' || event.key === ' ') {
-      if (row.pendingInput.trim()) {
-        event.preventDefault();
-        commitRowInput(row.id);
-      } else if (event.key === ',' || event.key === '，' || event.key === ' ') {
-        event.preventDefault();
-      }
-      return;
-    }
-    if (event.key === 'Backspace' && !row.pendingInput && row.names.length > 0) {
-      event.preventDefault();
-      setNotice('');
-      setError('');
-      setRows((prev) => prev.map((item) => (
-        item.id === row.id ? { ...item, names: item.names.slice(0, -1) } : item
-      )));
-    }
-  }, [commitRowInput]);
-
-  const handleTagPaste = useCallback((rowId: string, event: ClipboardEvent<HTMLInputElement>) => {
-    const pasted = event.clipboardData.getData('text');
-    if (/[\s,，;；\r\n]/.test(pasted)) {
-      event.preventDefault();
-      const tokens = splitLogicalNameTokens(pasted);
-      if (tokens.length > 0) {
-        setNotice('');
-        setError('');
-        setRows((prev) => prev.map((item) => (
-          item.id === rowId
-            ? { ...item, names: appendUniqueNames(item.names, [...splitLogicalNameTokens(item.pendingInput), ...tokens]), pendingInput: '' }
-            : item
-        )));
-      }
-    }
-  }, []);
-
   const handleSave = async () => {
     if (saving || !dirty) return;
     if (validationError) {
@@ -275,8 +263,8 @@ export function ModelMappingsPage() {
     setError('');
     setNotice('');
     try {
-      const persisted = await saveGlobalModelMappings(draftMappings);
-      applyLoadedMappings(persisted);
+      const persisted = await saveGlobalModelMappingConfig(draftConfig);
+      applyLoadedConfig(persisted);
       setNotice(t('modelMappings.saved'));
       void refreshModels();
     } catch (requestError) {
@@ -287,7 +275,7 @@ export function ModelMappingsPage() {
   };
 
   const handleReset = () => {
-    applyLoadedMappings(savedMappings);
+    applyLoadedConfig(savedConfig);
     setError('');
     setNotice('');
   };
@@ -295,14 +283,16 @@ export function ModelMappingsPage() {
   const handleAddRow = () => {
     setNotice('');
     setError('');
-    setRows((prev) => [...prev, { id: createRowId(), names: [], pendingInput: '', target: '', enabled: true }]);
+    setRows((prev) => [
+      ...prev,
+      { id: createRowId(), name: '', target: '', thinking: '', enabled: true },
+    ]);
   };
 
   const pickerModelsForRow = useCallback((row: MappingDraftRow) => {
-    const group = effectiveGroupFromRow(row);
-    const excluded = new Set(group.names.map((name) => name.trim().toLowerCase()).filter(Boolean));
-    if (excluded.size === 0) return baseTargetModels;
-    return baseTargetModels.filter((model) => !excluded.has(model.name.trim().toLowerCase()));
+    const excluded = row.name.trim().toLowerCase();
+    if (!excluded) return baseTargetModels;
+    return baseTargetModels.filter((model) => model.name.trim().toLowerCase() !== excluded);
   }, [baseTargetModels]);
 
   return (
@@ -321,6 +311,11 @@ export function ModelMappingsPage() {
             <span className="model-mappings-pill">
               {t('modelMappings.modelCount', { count: baseTargetModels.length })}
             </span>
+            {exposeOnlyMappedModels ? (
+              <span className="model-mappings-pill active">
+                {t('modelMappings.exposeOnly.badgeOn')}
+              </span>
+            ) : null}
             {dirty ? (
               <span className="model-mappings-pill active">{t('modelMappings.dirty')}</span>
             ) : null}
@@ -373,157 +368,178 @@ export function ModelMappingsPage() {
           <EmptyState title={t('modelMappings.loading')} />
         </section>
       ) : (
-        <section className="panel model-mappings-panel">
-          <div className="model-mappings-panel-head">
-            <div>
-              <h2>{t('modelMappings.table.title')}</h2>
-              <p>{t('modelMappings.table.subtitle')}</p>
+        <>
+          <section className="panel model-mappings-mode-card">
+            <div className="model-mappings-mode-copy">
+              <h2>{t('modelMappings.exposeOnly.title')}</h2>
+              <p>{t('modelMappings.exposeOnly.description')}</p>
             </div>
-            <button
-              type="button"
-              className="secondary-button compact-button"
+            <Switch
+              checked={exposeOnlyMappedModels}
               disabled={saving}
-              onClick={handleAddRow}
-            >
-              <Plus size={15} />
-              {t('modelMappings.table.add')}
-            </button>
-          </div>
+              aria-label={t('modelMappings.exposeOnly.title')}
+              onChange={(event) => {
+                const checked = event.target.checked;
+                setNotice('');
+                setError('');
+                setExposeOnlyMappedModels(checked);
+              }}
+            />
+          </section>
 
-          {rows.length === 0 ? (
-            <EmptyState variant="box" title={t('modelMappings.table.emptyTitle')}>
-              {t('modelMappings.table.emptyDescription')}
-            </EmptyState>
-          ) : (
-            <>
-              <div className="model-mappings-table-head" aria-hidden="true">
-                <span>{t('modelMappings.table.colLogical')}</span>
-                <span />
-                <span>{t('modelMappings.table.colTarget')}</span>
-                <span>{t('modelMappings.table.colAction')}</span>
+          <section className="panel model-mappings-panel">
+            <div className="model-mappings-panel-head">
+              <div>
+                <h2>{t('modelMappings.table.title')}</h2>
+                <p>{t('modelMappings.table.subtitle')}</p>
               </div>
+              <button
+                type="button"
+                className="secondary-button compact-button"
+                disabled={saving}
+                onClick={handleAddRow}
+              >
+                <Plus size={15} />
+                {t('modelMappings.table.add')}
+              </button>
+            </div>
 
-              <div className="model-mappings-rows">
-                {rows.map((row) => (
-                  <article
-                    key={row.id}
-                    className={`model-mapping-row${!row.enabled ? ' is-disabled' : ''}`}
-                  >
-                    <div className="model-mapping-tags-box">
-                      {row.names.map((name) => (
-                        <span key={name} className="model-mapping-tag">
-                          <button
-                            type="button"
-                            className="model-mapping-tag-copy"
-                            title={copiedName === name ? t('modelMappings.copied') : t('modelMappings.copy', { name })}
-                            onClick={() => void handleCopy(name)}
-                          >
-                            <span>{name}</span>
-                            {copiedName === name ? <Check size={12} /> : <Copy size={11} />}
-                          </button>
-                          <button
-                            type="button"
-                            className="model-mapping-tag-remove"
+            {rows.length === 0 ? (
+              <EmptyState variant="box" title={t('modelMappings.table.emptyTitle')}>
+                {t('modelMappings.table.emptyDescription')}
+              </EmptyState>
+            ) : (
+              <>
+                <div className="model-mappings-table-head" aria-hidden="true">
+                  <span>{t('modelMappings.table.colLogical')}</span>
+                  <span />
+                  <span>{t('modelMappings.table.colTarget')}</span>
+                  <span>{t('modelMappings.table.colThinking')}</span>
+                  <span>{t('modelMappings.table.colAction')}</span>
+                </div>
+
+                <div className="model-mappings-rows">
+                  {rows.map((row) => {
+                    const trimmedName = row.name.trim();
+                    const hint = targetThinkingHint(row.target);
+                    return (
+                      <article
+                        key={row.id}
+                        className={`model-mapping-row${!row.enabled ? ' is-disabled' : ''}`}
+                      >
+                        <div className="model-mapping-name-box">
+                          <input
+                            type="text"
+                            className="model-mapping-name-input"
+                            value={row.name}
                             disabled={saving}
-                            aria-label={t('modelMappings.table.removeTag', { name })}
-                            title={t('modelMappings.table.removeTag', { name })}
-                            onClick={() => {
+                            maxLength={240}
+                            placeholder={t('modelMappings.table.namePlaceholder')}
+                            onChange={(event) => {
+                              const value = event.target.value;
                               setNotice('');
                               setError('');
                               setRows((prev) => prev.map((item) => (
-                                item.id === row.id
-                                  ? { ...item, names: item.names.filter((existing) => existing !== name) }
-                                  : item
+                                item.id === row.id ? { ...item, name: value } : item
+                              )));
+                            }}
+                          />
+                          {trimmedName ? (
+                            <button
+                              type="button"
+                              className="icon-button quiet"
+                              title={copiedName === trimmedName ? t('modelMappings.copied') : t('modelMappings.copy', { name: trimmedName })}
+                              aria-label={t('modelMappings.copy', { name: trimmedName })}
+                              onClick={() => void handleCopy(trimmedName)}
+                            >
+                              {copiedName === trimmedName ? <Check size={13} /> : <Copy size={13} />}
+                            </button>
+                          ) : null}
+                        </div>
+
+                        <span className="model-mapping-arrow" aria-hidden="true">
+                          <ArrowRight size={15} />
+                        </span>
+
+                        <div className="model-mapping-target">
+                          <AgentModelPicker
+                            models={pickerModelsForRow(row)}
+                            value={row.target}
+                            loading={modelsLoading}
+                            disabled={saving}
+                            allowCustomValue
+                            preserveValue
+                            onRefresh={() => void refreshModels()}
+                            onChange={(nextTarget) => {
+                              setNotice('');
+                              setError('');
+                              setRows((prev) => prev.map((item) => (
+                                item.id === row.id ? { ...item, target: nextTarget } : item
+                              )));
+                            }}
+                          />
+                        </div>
+
+                        <div className="model-mapping-thinking">
+                          <Select
+                            value={row.thinking}
+                            disabled={saving}
+                            aria-label={`${trimmedName || 'mapping'} ${t('modelMappings.table.colThinking')}`}
+                            onChange={(event) => {
+                              const nextThinking = normalizeMappingThinking(event.target.value);
+                              setNotice('');
+                              setError('');
+                              setRows((prev) => prev.map((item) => (
+                                item.id === row.id ? { ...item, thinking: nextThinking } : item
                               )));
                             }}
                           >
-                            <X size={12} />
+                            {MODEL_MAPPING_THINKING_OPTIONS.map((option) => (
+                              <option key={option || 'inherit'} value={option}>
+                                {thinkingOptionLabel(option)}
+                              </option>
+                            ))}
+                          </Select>
+                          {hint ? <span className="model-mapping-thinking-hint">{hint}</span> : null}
+                        </div>
+
+                        <div className="model-mapping-controls">
+                          <Switch
+                            checked={row.enabled}
+                            disabled={saving}
+                            aria-label={`${trimmedName || 'mapping'} ${row.enabled ? t('modelMappings.enabled') : t('modelMappings.disabled')}`}
+                            onChange={(event) => {
+                              const checked = event.target.checked;
+                              setNotice('');
+                              setError('');
+                              setRows((prev) => prev.map((item) => (
+                                item.id === row.id ? { ...item, enabled: checked } : item
+                              )));
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="icon-button quiet"
+                            disabled={saving}
+                            title={t('modelMappings.table.remove')}
+                            aria-label={t('modelMappings.table.remove')}
+                            onClick={() => {
+                              setNotice('');
+                              setError('');
+                              setRows((prev) => prev.filter((item) => item.id !== row.id));
+                            }}
+                          >
+                            <Trash2 size={15} />
                           </button>
-                        </span>
-                      ))}
-                      <input
-                        type="text"
-                        className="model-mapping-tag-input"
-                        value={row.pendingInput}
-                        disabled={saving}
-                        maxLength={240}
-                        placeholder={
-                          row.names.length === 0
-                            ? t('modelMappings.table.namePlaceholder')
-                            : t('modelMappings.table.namePlaceholderMore')
-                        }
-                        onChange={(event) => {
-                          const value = event.target.value;
-                          setNotice('');
-                          setError('');
-                          setRows((prev) => prev.map((item) => (
-                            item.id === row.id ? { ...item, pendingInput: value } : item
-                          )));
-                        }}
-                        onKeyDown={(event) => handleTagKeyDown(row, event)}
-                        onPaste={(event) => handleTagPaste(row.id, event)}
-                        onBlur={() => commitRowInput(row.id)}
-                      />
-                    </div>
-
-                    <span className="model-mapping-arrow" aria-hidden="true">
-                      <ArrowRight size={15} />
-                    </span>
-
-                    <div className="model-mapping-target">
-                      <AgentModelPicker
-                        models={pickerModelsForRow(row)}
-                        value={row.target}
-                        loading={modelsLoading}
-                        disabled={saving}
-                        allowCustomValue
-                        preserveValue
-                        onRefresh={() => void refreshModels()}
-                        onChange={(nextTarget) => {
-                          setNotice('');
-                          setError('');
-                          setRows((prev) => prev.map((item) => (
-                            item.id === row.id ? { ...item, target: nextTarget } : item
-                          )));
-                        }}
-                      />
-                    </div>
-
-                    <div className="model-mapping-controls">
-                      <Switch
-                        checked={row.enabled}
-                        disabled={saving}
-                        aria-label={`${row.names.join(',') || 'mapping'} ${row.enabled ? t('modelMappings.enabled') : t('modelMappings.disabled')}`}
-                        onChange={(event) => {
-                          const checked = event.target.checked;
-                          setNotice('');
-                          setError('');
-                          setRows((prev) => prev.map((item) => (
-                            item.id === row.id ? { ...item, enabled: checked } : item
-                          )));
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="icon-button quiet"
-                        disabled={saving}
-                        title={t('modelMappings.table.remove')}
-                        aria-label={t('modelMappings.table.remove')}
-                        onClick={() => {
-                          setNotice('');
-                          setError('');
-                          setRows((prev) => prev.filter((item) => item.id !== row.id));
-                        }}
-                      >
-                        <Trash2 size={15} />
-                      </button>
-                    </div>
-                  </article>
-                ))}
-              </div>
-            </>
-          )}
-        </section>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </section>
+        </>
       )}
     </section>
   );
