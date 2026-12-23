@@ -15,8 +15,9 @@
 
 2. **自动更新签名私钥只在 GitHub Secrets，本机手动上传包必须补签清单**
    - 现象：本机未购 Apple 开发者证书，macOS 客户端自动更新依赖 `portable-update-darwin-v2.json` 内的 **Ed25519 签名**（私钥 `MACOS_UPDATE_ED25519_PRIVATE_KEY` 仅存在 GitHub Secrets，无法导出）。若仅手动上传 `.tar.gz` 而不补签清单，手动下载可用但软件内「检查更新 / 一键升级」检测不到或验签失败。
-   - 规避：统一通过 `.github/workflows/sign-release-manifests.yml`（运行在 `ubuntu-24.04`，秒启动、不编译代码，~25 秒完成）传入 `release_tag=vX.Y.Z` 生成并上传带签名的 `portable-update-*.json`。
-   - **单架构兜底（已支持 `--allow-partial true`）**：GitHub 免费账号的 `macos-15-intel` 和 `macos-26` 均可能在排队 15 分钟后被自动取消。`sign-release-manifests.yml` 已支持单架构补签：只要 Release 里有 `Darwin-aarch64`（本机编）和 `Linux` 双架构（云端 `ubuntu` 5 分钟必过），就能直接签出有效的 `portable-update-darwin-v2.json`（含 `darwin-aarch64`）和 `portable-update-linux.json`，客户端按本机架构查找并验签升级，彻底不再受 GitHub macOS Runner 排队影响。
+   - 规避：统一通过 `.github/workflows/sign-release-manifests.yml`（运行在 `ubuntu-24.04`，秒启动、不编译代码，~15 秒完成）传入 `release_tag=vX.Y.Z` 生成并上传带签名的 `portable-update-*.json`。
+   - **硬性铁律：老客户端强校验双架构齐全！** `src-tauri/src/app_update.rs` 的 `validate_portable_update_asset_catalog` 硬编码检查 `assets.len() == 2`（缺 `darwin-amd64` 会直接报错 `The application update manifest must include both Darwin architectures`）。因此 **macOS 必须同时提供 `Darwin-aarch64` 和 `Darwin-amd64` 两个包**！
+   - **永久摆脱 GitHub macOS 排队的本机双架构编译法**：GitHub 免费账号的 `macos-15-intel` 与 `macos-26` 均常在排队 15 分钟后被取消；但本机 Apple Silicon Mac 自带通用 macOS SDK（`clang -arch x86_64` 原生可用），只需临时下载官方 `rust-1.97.1-aarch64-apple-darwin` + `rust-std-1.97.1-x86_64-apple-darwin` 到 `/tmp/rust-official`（Homebrew 版 `rustc` 带 `(Homebrew)` 标记无法混用官方 `rust-std`），即可在本机 3 分钟内直接编完 **M 芯片 + Intel 双架构 Mac 包**，云端只需负责 5 分钟的 Linux 双架构和 10 秒的补签！
 
 3. **更新说明文件必须随 Tag 提交且目录名严格匹配（以后只写中文）**
    - 现象：`scripts/release-notes.mjs` 与 `sign-release-manifests.yml` 会按 tag 读取 `docs/release-notes/vX.Y.Z/zh-CN.md`，不读取网页手改的 Release 正文。漏建文件会导致客户端内显示缺失提示。
