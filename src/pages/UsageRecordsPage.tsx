@@ -73,6 +73,7 @@ import { Dialog } from '../components/Dialog';
 import { UsageAnalysisView, type UsageAnalysis, type UsageCategory } from './UsageAnalysisView';
 import { Select } from '../components/Select';
 import { AgentUsageView } from './AgentUsageView';
+import { CacheHitStatCard } from '../components/UsageCacheBreakdown';
 
 type UsageTab = 'overview' | 'live-routing' | 'analysis' | 'events' | 'pricing' | 'agent-usage' | 'data-management';
 type UsageRange = '4h' | '24h' | 'today' | '7d' | '30d' | 'all' | 'custom';
@@ -430,7 +431,26 @@ export function UsageRecordsPage() {
       (activeTab === 'pricing' && !pricing));
 
   const modelOptions = filterOptions(optionsAnalysis.models);
-  const sourceOptions = [...(optionsAnalysis.upstreams ?? [])].sort((a, b) => a.label.localeCompare(b.label));
+  const sourceOptions = useMemo(() => {
+    const sorted = [...(optionsAnalysis.upstreams ?? [])].sort((a, b) => a.label.localeCompare(b.label));
+    if (source && !sorted.some((item) => item.key === source)) {
+      const matchedBackend = overview?.cacheBackends?.find((item) => item.key === source);
+      if (matchedBackend) {
+        return [
+          {
+            key: matchedBackend.key,
+            label: matchedBackend.label,
+            requests: matchedBackend.requests,
+            failures: 0,
+            tokens: matchedBackend.inputTokens,
+            provider: matchedBackend.provider,
+          },
+          ...sorted,
+        ];
+      }
+    }
+    return sorted;
+  }, [optionsAnalysis.upstreams, overview?.cacheBackends, source]);
   const keyOptions = filterOptions(optionsAnalysis.apiKeys);
   const filterPanel = (
     <section className="panel surface-bare usage-filter-panel">
@@ -567,12 +587,31 @@ export function UsageRecordsPage() {
 
       {activeTab === 'live-routing' ? (
         <div className="usage-live-routing-layout">
-          <UsageStatGrid overview={overview ?? emptyOverview} />
+          <UsageStatGrid
+            overview={overview ?? emptyOverview}
+            activeBackendKey={source}
+            onSelectBackend={(key) => changeFilter(setSource, key)}
+          />
           <RoutingPanel />
         </div>
       ) : null}
-      {activeTab === 'overview' && overview ? <OverviewView overview={overview} range={overviewRange} /> : null}
-      {activeTab === 'analysis' && (analysis || overview) ? <UsageAnalysisView analysis={analysis} overview={overview} range={overviewRange} /> : null}
+      {activeTab === 'overview' && overview ? (
+        <OverviewView
+          overview={overview}
+          range={overviewRange}
+          activeBackendKey={source}
+          onSelectBackend={(key) => changeFilter(setSource, key)}
+        />
+      ) : null}
+      {activeTab === 'analysis' && (analysis || overview) ? (
+        <UsageAnalysisView
+          analysis={analysis}
+          overview={overview}
+          range={overviewRange}
+          activeBackendKey={source}
+          onSelectBackend={(key) => changeFilter(setSource, key)}
+        />
+      ) : null}
       {activeTab === 'events' ? (
         <EventsView
           events={events ?? { items: [], total: 0, page, pageSize, totalPages: 1 }}
@@ -819,7 +858,15 @@ function UsageDataManagementView() {
   );
 }
 
-function UsageStatGrid({ overview }: { overview: UsageOverview }) {
+function UsageStatGrid({
+  overview,
+  activeBackendKey = '',
+  onSelectBackend,
+}: {
+  overview: UsageOverview;
+  activeBackendKey?: string;
+  onSelectBackend?: (key: string) => void;
+}) {
   const { t } = useI18n();
   const cards = [
     {
@@ -895,22 +942,48 @@ function UsageStatGrid({ overview }: { overview: UsageOverview }) {
 
   return (
     <div className="surface-card usage-stat-grid">
-      {cards.map(({ key, tone, label, value, metaTitle }) => (
-        <article className={`panel usage-stat-card tone-${tone}`} key={key} title={metaTitle}>
-          <span className="usage-stat-card-label">{label}</span>
-          <strong className="usage-stat-card-value">{value}</strong>
-        </article>
-      ))}
+      {cards.map(({ key, tone, label, value, metaTitle }) =>
+        key === 'cache' ? (
+          <CacheHitStatCard
+            key={key}
+            overview={overview}
+            label={label}
+            value={value}
+            metaTitle={metaTitle}
+            activeBackendKey={activeBackendKey}
+            onSelectBackend={onSelectBackend}
+          />
+        ) : (
+          <article className={`panel usage-stat-card tone-${tone}`} key={key} title={metaTitle}>
+            <span className="usage-stat-card-label">{label}</span>
+            <strong className="usage-stat-card-value">{value}</strong>
+          </article>
+        ),
+      )}
     </div>
   );
 }
 
-function OverviewView({ overview, range }: { overview: UsageOverview; range?: Pick<UsageQuery, 'start' | 'end'> }) {
+function OverviewView({
+  overview,
+  range,
+  activeBackendKey = '',
+  onSelectBackend,
+}: {
+  overview: UsageOverview;
+  range?: Pick<UsageQuery, 'start' | 'end'>;
+  activeBackendKey?: string;
+  onSelectBackend?: (key: string) => void;
+}) {
   const { t } = useI18n();
 
   return (
     <div className="usage-overview-layout">
-      <UsageStatGrid overview={overview} />
+      <UsageStatGrid
+        overview={overview}
+        activeBackendKey={activeBackendKey}
+        onSelectBackend={onSelectBackend}
+      />
       <UsageOverviewPanels>
         <section className="panel surface-card usage-trend-panel">
           <div className="usage-section-heading">

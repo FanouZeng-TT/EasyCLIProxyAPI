@@ -1,3 +1,5 @@
+use serde_json::{Map, Value};
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct TokenValues {
     pub(super) input: u64,
@@ -9,6 +11,69 @@ pub(super) struct TokenValues {
     pub(super) cache_creation: u64,
     pub(super) total: u64,
     pub(super) clamped: ClampedTokenFields,
+}
+
+fn exact_u64(object: &Map<String, Value>, key: &str) -> Option<u64> {
+    let value = object.get(key)?;
+    if let Some(v) = value.as_u64() {
+        return Some(v);
+    }
+    if let Some(v) = value.as_i64() {
+        return u64::try_from(v).ok();
+    }
+    None
+}
+
+/// Consume authoritative CLIProxyAPI `token_breakdown` (v2, `quality: "complete"`).
+///
+/// Upstream CLIProxyAPI normalizes Anthropic (`/v1/messages`), OpenAI Responses,
+/// Chat Completions, Gemini, and plugin gateways into canonical `input.total_tokens`
+/// (inclusive of `cache_read_tokens` and `cache_write_tokens`) and `output.total_tokens`
+/// (inclusive of `reasoning_tokens`). Preferring this avoids executor/provider guesswork.
+pub(super) fn parse_token_breakdown(object: &Map<String, Value>) -> Option<TokenValues> {
+    let breakdown = object.get("token_breakdown")?.as_object()?;
+    let schema_version = exact_u64(breakdown, "schema_version")?;
+    if schema_version != 2 {
+        return None;
+    }
+    let quality = breakdown.get("quality")?.as_str()?.trim();
+    if !quality.eq_ignore_ascii_case("complete") {
+        return None;
+    }
+
+    let input_obj = breakdown.get("input")?.as_object()?;
+    let output_obj = breakdown.get("output")?.as_object()?;
+
+    let input_total = exact_u64(input_obj, "total_tokens")?;
+    let cache_read = exact_u64(input_obj, "cache_read_tokens").unwrap_or(0);
+    let cache_write = exact_u64(input_obj, "cache_write_tokens").unwrap_or(0);
+    let output_total = exact_u64(output_obj, "total_tokens")?;
+    let reasoning = exact_u64(output_obj, "reasoning_tokens").unwrap_or(0);
+
+    // Reject inconsistent payloads so we cleanly fall back to legacy normalization.
+    let cache_sum = cache_read.checked_add(cache_write)?;
+    if input_total < cache_sum || output_total < reasoning {
+        return None;
+    }
+
+    let reported_total = exact_u64(breakdown, "total_tokens").unwrap_or(0);
+    let canonical_total = if reported_total > 0 {
+        reported_total
+    } else {
+        input_total.saturating_add(output_total)
+    };
+
+    Some(TokenValues {
+        input: input_total,
+        output: output_total,
+        reasoning,
+        cached: cache_read,
+        cache_read,
+        cache_read_present: true,
+        cache_creation: cache_write,
+        total: canonical_total,
+        clamped: ClampedTokenFields::default(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -57,7 +122,11 @@ pub(super) fn normalize(
 ) -> TokenValues {
     let (handler, parser_contract) = resolve_handler(executor_type, provider, auth_type);
     let raw_tokens = tokens;
+    let cached_mirrors_write_only = tokens.cache_read == 0
+        && tokens.cache_creation > 0
+        && tokens.cached == tokens.cache_creation;
     if handler != TokenHandler::Claude
+        && !cached_mirrors_write_only
         && !tokens.clamped.cached
         && !tokens.clamped.cache_read
         && tokens.cache_read == 0
@@ -74,8 +143,25 @@ pub(super) fn normalize(
             normalize_responses(tokens, parser_contract, executor_type, raw_tokens)
         }
         TokenHandler::OpenAiCompatibility => normalize_openai_compatibility(tokens),
-        TokenHandler::Strict => reconcile_zero_total(tokens),
+        TokenHandler::Strict => normalize_strict(tokens),
     }
+}
+
+fn normalize_strict(mut tokens: TokenValues) -> TokenValues {
+    if !tokens.clamped.blocks_parent_contract() && !tokens.clamped.total && tokens.total > 0 {
+        if let Some(cache_total) = checked_sum(&[tokens.cache_read, tokens.cache_creation]) {
+            if cache_total > 0
+                && (tokens.input > 0 || tokens.output > 0 || tokens.cache_creation > 0)
+                && checked_sum(&[tokens.input, cache_total, tokens.output]) == Some(tokens.total)
+            {
+                if let Some(canonical_input) = checked_sum(&[tokens.input, cache_total]) {
+                    tokens.input = canonical_input;
+                    tokens.cached = tokens.cache_read;
+                }
+            }
+        }
+    }
+    reconcile_zero_total(tokens)
 }
 
 fn resolve_handler(executor_type: &str, provider: &str, auth_type: &str) -> (TokenHandler, bool) {
@@ -394,5 +480,78 @@ mod tests {
         );
         assert_eq!(tokens.input, 100);
         assert_eq!(tokens.total, 120);
+    }
+
+    #[test]
+    fn parses_authoritative_v2_token_breakdown_for_any_provider() {
+        let payload = serde_json::json!({
+            "token_breakdown": {
+                "schema_version": 2,
+                "quality": "complete",
+                "total_tokens": 24254,
+                "input": {
+                    "total_tokens": 24244,
+                    "uncached_tokens": 1313,
+                    "cache_read_tokens": 22845,
+                    "cache_write_tokens": 86
+                },
+                "output": {
+                    "total_tokens": 10,
+                    "non_reasoning_tokens": 10,
+                    "reasoning_tokens": 0
+                }
+            }
+        });
+        let parsed = parse_token_breakdown(payload.as_object().unwrap()).unwrap();
+        assert_eq!(parsed.input, 24244);
+        assert_eq!(parsed.cache_read, 22845);
+        assert_eq!(parsed.cache_creation, 86);
+        assert_eq!(parsed.output, 10);
+        assert_eq!(parsed.total, 24254);
+    }
+
+    #[test]
+    fn strict_fallback_avoids_write_only_fake_hit_and_folds_proven_non_inclusive_input() {
+        // First-turn cache write: cache_read == 0, cached == cache_creation == 54600
+        let write_only = normalize(
+            "unknown",
+            "byteproxy",
+            "unknown",
+            TokenValues {
+                input: 112606,
+                output: 251,
+                cached: 54600,
+                cache_read: 0,
+                cache_read_present: true,
+                cache_creation: 54600,
+                total: 167457,
+                ..TokenValues::default()
+            },
+        );
+        assert_eq!(write_only.cache_read, 0);
+        assert_eq!(write_only.cache_creation, 54600);
+        assert_eq!(write_only.input, 167206);
+        assert_eq!(write_only.total, 167457);
+
+        // Warm turn without token_breakdown: input + cache_read + cache_creation + output == total
+        let warm = normalize(
+            "unknown",
+            "byteproxy",
+            "unknown",
+            TokenValues {
+                input: 1313,
+                output: 10,
+                cached: 22845,
+                cache_read: 22845,
+                cache_read_present: true,
+                cache_creation: 86,
+                total: 24254,
+                ..TokenValues::default()
+            },
+        );
+        assert_eq!(warm.input, 24244);
+        assert_eq!(warm.cache_read, 22845);
+        assert_eq!(warm.cache_creation, 86);
+        assert_eq!(warm.total, 24254);
     }
 }

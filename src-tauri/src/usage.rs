@@ -1,3 +1,4 @@
+mod backend;
 mod resp;
 mod sources;
 mod token;
@@ -32,7 +33,8 @@ use tokio_util::sync::CancellationToken;
 use self::{
     resp::{pull_usage_queue, UsageSubscription},
     token::{
-        normalize as normalize_keeper_tokens, ClampedTokenFields, TokenValues as KeeperTokenValues,
+        normalize as normalize_keeper_tokens, parse_token_breakdown, ClampedTokenFields,
+        TokenValues as KeeperTokenValues,
     },
 };
 
@@ -45,6 +47,7 @@ const LEGACY_JSON_MIGRATION_KEY: &str = "legacy_json_v1";
 const USAGE_DATABASE_MIGRATION_KEY: &str = "keeper_v3";
 const USAGE_FAILURE_MIGRATION_KEY: &str = "failure_details_v4";
 const USAGE_EVENT_KEY_MIGRATION_KEY: &str = "event_key_v5";
+const USAGE_CACHE_ACCOUNTING_MIGRATION_KEY: &str = "cache_accounting_v6";
 const USAGE_DATABASE_MAX_MB_KEY: &str = "max_database_size_mb";
 const USAGE_UPDATED_EVENT: &str = "usage-records-updated";
 
@@ -322,6 +325,21 @@ pub(crate) struct UsageQuery {
     page_size: Option<usize>,
 }
 
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UsageCacheBackend {
+    key: String,
+    label: String,
+    provider: String,
+    requests: u64,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    uncached_input_tokens: u64,
+    cache_hit_rate: f64,
+    cache_write_rate: f64,
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageOverview {
@@ -345,6 +363,7 @@ pub(crate) struct UsageOverview {
     estimated_cost: f64,
     priced_requests: u64,
     timeline: Vec<UsageTimelinePoint>,
+    cache_backends: Vec<UsageCacheBackend>,
 }
 
 #[derive(Default, Serialize)]
@@ -662,6 +681,7 @@ fn initialize_usage_storage_at(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("Failed to enable SQLite WAL: {error}"))?;
     migrate_usage_database(&mut connection, root)?;
     migrate_legacy_json_storage(&mut connection, root)?;
+    migrate_historical_cache_accounting(&mut connection, root)?;
     cleanup_usage_inbox(&connection, Local::now())?;
     enforce_usage_database_limit(&connection).map(|_| ())
 }
@@ -722,17 +742,137 @@ pub(crate) async fn shrink_usage_database(
     Ok(settings)
 }
 
+const CACHE_FAKE_HIT_WHERE_SQL: &str = r#"
+    lower(trim(model)) <> 'unknown'
+    AND cache_read_tokens > 0
+    AND cache_read_tokens = cache_creation_tokens
+    AND total_tokens > 0
+    AND input_tokens + cache_creation_tokens + output_tokens = total_tokens
+"#;
+
+const CACHE_NON_INCLUSIVE_WHERE_SQL: &str = r#"
+    lower(trim(model)) <> 'unknown'
+    AND cache_read_tokens + cache_creation_tokens > 0
+    AND (
+        (total_tokens > 0
+         AND (input_tokens > 0 OR output_tokens > 0 OR cache_creation_tokens > 0)
+         AND input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens = total_tokens)
+        OR
+        (input_tokens > 0
+         AND cache_read_tokens + cache_creation_tokens > input_tokens
+         AND (total_tokens = 0
+              OR total_tokens = input_tokens + output_tokens
+              OR lower(executor_type) = 'claudeexecutor'
+              OR lower(provider) = 'claude'
+              OR lower(provider) LIKE '%anthropic%'))
+    )
+"#;
+
+fn count_historical_cache_anomalies(connection: &Connection) -> Result<i64, String> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM usage_events WHERE ({CACHE_FAKE_HIT_WHERE_SQL}) OR ({CACHE_NON_INCLUSIVE_WHERE_SQL})"
+    );
+    connection
+        .query_row(&sql, [], |row| row.get(0))
+        .map_err(|error| format!("Failed to check historical usage cache anomalies: {error}"))
+}
+
+fn apply_historical_cache_repairs(transaction: &Transaction<'_>) -> Result<usize, String> {
+    let fixed_fake_hits = transaction
+        .execute(
+            &format!(
+                r#"UPDATE usage_events
+                   SET cache_read_tokens = 0,
+                       cached_tokens = 0,
+                       input_tokens = input_tokens + cache_creation_tokens
+                   WHERE {CACHE_FAKE_HIT_WHERE_SQL}"#
+            ),
+            [],
+        )
+        .map_err(|error| format!("Failed to repair historical write-only cache hits: {error}"))?;
+    let fixed_non_inclusive = transaction
+        .execute(
+            &format!(
+                r#"UPDATE usage_events
+                   SET input_tokens = input_tokens + cache_read_tokens + cache_creation_tokens,
+                       total_tokens = CASE
+                           WHEN total_tokens = 0
+                                OR total_tokens = input_tokens + output_tokens
+                           THEN input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens
+                           ELSE total_tokens
+                       END,
+                       cached_tokens = MAX(cached_tokens, cache_read_tokens + cache_creation_tokens)
+                   WHERE {CACHE_NON_INCLUSIVE_WHERE_SQL}"#
+            ),
+            [],
+        )
+        .map_err(|error| format!("Failed to repair historical non-inclusive cache inputs: {error}"))?;
+    Ok(fixed_fake_hits + fixed_non_inclusive)
+}
+
+fn migrate_historical_cache_accounting(connection: &mut Connection, root: &Path) -> Result<(), String> {
+    let done: Option<String> = connection
+        .query_row(
+            "SELECT value FROM usage_metadata WHERE key = ?1",
+            params![USAGE_CACHE_ACCOUNTING_MIGRATION_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to inspect cache accounting migration state: {error}"))?;
+    if done.is_some() {
+        return Ok(());
+    }
+
+    let anomaly_count = count_historical_cache_anomalies(connection)?;
+    if anomaly_count > 0 {
+        let backup_dir = root.join(USAGE_BACKUP_DIR_NAME);
+        fs::create_dir_all(&backup_dir)
+            .map_err(|error| format!("Failed to create cache migration backup directory: {error}"))?;
+        let backup_path = backup_dir.join(format!(
+            "usage-before-cache-accounting-v6-{}.db",
+            unique_file_stamp()
+        ));
+        connection
+            .execute(
+                "VACUUM INTO ?1",
+                params![backup_path.to_string_lossy().to_string()],
+            )
+            .map_err(|error| format!("Failed to back up usage records before cache migration: {error}"))?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("Failed to start cache accounting migration transaction: {error}"))?;
+        apply_historical_cache_repairs(&transaction)?;
+        transaction
+            .execute(
+                "INSERT INTO usage_metadata (key, value) VALUES (?1, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+                params![USAGE_CACHE_ACCOUNTING_MIGRATION_KEY],
+            )
+            .map_err(|error| format!("Failed to mark cache accounting migration complete: {error}"))?;
+        transaction
+            .commit()
+            .map_err(|error| format!("Failed to commit cache accounting migration: {error}"))?;
+        return Ok(());
+    }
+
+    connection
+        .execute(
+            "INSERT INTO usage_metadata (key, value) VALUES (?1, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+            params![USAGE_CACHE_ACCOUNTING_MIGRATION_KEY],
+        )
+        .map_err(|error| format!("Failed to record cache accounting migration marker: {error}"))?;
+    Ok(())
+}
+
 fn repair_usage_cache_records_at(root: &Path) -> Result<UsageRepairResult, String> {
     let mut connection = open_usage_database_at(root)?;
     let candidate_count: i64 = connection
         .query_row(
-            r#"SELECT COUNT(*) FROM usage_events
-               WHERE lower(trim(model)) = 'unknown'
-                  OR (input_tokens > 0
-                      AND cache_read_tokens + cache_creation_tokens > input_tokens
-                      AND (lower(executor_type) = 'claudeexecutor'
-                           OR lower(provider) = 'claude'
-                           OR lower(provider) LIKE '%anthropic%'))"#,
+            &format!(
+                r#"SELECT COUNT(*) FROM usage_events
+                   WHERE lower(trim(model)) = 'unknown'
+                      OR ({CACHE_FAKE_HIT_WHERE_SQL})
+                      OR ({CACHE_NON_INCLUSIVE_WHERE_SQL})"#
+            ),
             [],
             |row| row.get(0),
         )
@@ -745,9 +885,9 @@ fn repair_usage_cache_records_at(root: &Path) -> Result<UsageRepairResult, Strin
     let backup_path = {
         let backup_dir = root.join(USAGE_BACKUP_DIR_NAME);
         fs::create_dir_all(&backup_dir)
-            .map_err(|error| format!("Failed to create Claude usage record migration backup directory: {error}"))?;
+            .map_err(|error| format!("Failed to create usage record repair backup directory: {error}"))?;
         let backup_path = backup_dir.join(format!(
-            "usage-before-history-repair-v2-{}.db",
+            "usage-before-history-repair-v3-{}.db",
             unique_file_stamp()
         ));
         connection
@@ -755,33 +895,14 @@ fn repair_usage_cache_records_at(root: &Path) -> Result<UsageRepairResult, Strin
                 "VACUUM INTO ?1",
                 params![backup_path.to_string_lossy().to_string()],
             )
-            .map_err(|error| format!("Failed to back up Claude usage records: {error}"))?;
+            .map_err(|error| format!("Failed to back up usage records: {error}"))?;
         backup_path.to_string_lossy().to_string()
     };
 
     let transaction = connection
         .transaction()
-        .map_err(|error| format!("Failed to begin Claude usage record migration transaction: {error}"))?;
-    let migrated = transaction
-        .execute(
-            r#"UPDATE usage_events
-               SET input_tokens = input_tokens + cache_read_tokens + cache_creation_tokens,
-                   total_tokens = CASE
-                       WHEN total_tokens = 0
-                            OR total_tokens = input_tokens + output_tokens
-                       THEN input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens
-                       ELSE total_tokens
-                   END,
-                   cached_tokens = MAX(cached_tokens, cache_read_tokens + cache_creation_tokens)
-               WHERE input_tokens > 0
-                 AND cache_read_tokens + cache_creation_tokens > input_tokens
-                 AND lower(trim(model)) <> 'unknown'
-                 AND (lower(executor_type) = 'claudeexecutor'
-                      OR lower(provider) = 'claude'
-                      OR lower(provider) LIKE '%anthropic%')"#,
-            [],
-        )
-        .map_err(|error| format!("Failed to migrate Claude usage records: {error}"))?;
+        .map_err(|error| format!("Failed to begin usage record repair transaction: {error}"))?;
+    let migrated = apply_historical_cache_repairs(&transaction)?;
     let deleted = transaction
         .execute(
             "DELETE FROM usage_events WHERE lower(trim(model)) = 'unknown'",
@@ -790,7 +911,7 @@ fn repair_usage_cache_records_at(root: &Path) -> Result<UsageRepairResult, Strin
         .map_err(|error| format!("Failed to delete historical unknown records: {error}"))?;
     transaction
         .commit()
-        .map_err(|error| format!("Failed to commit Claude usage record migration: {error}"))?;
+        .map_err(|error| format!("Failed to commit usage record repair: {error}"))?;
     Ok(UsageRepairResult {
         scanned: candidate_count.max(0) as u64,
         repaired: migrated as u64,
@@ -2790,38 +2911,45 @@ fn normalize_usage_record(value: Value, config: &GuiConfigFile) -> Result<UsageR
     let executor_type = string_field(object, "executor_type").unwrap_or_default();
     let auth_type = string_field(object, "auth_type").unwrap_or_default();
     let tokens_object = object.get("tokens").and_then(Value::as_object);
-    let cache_read_present = tokens_object
-        .and_then(|tokens| tokens.get("cache_read_tokens"))
-        .is_some();
-    let raw_cache_read_tokens = token_u64(tokens_object, "cache_read_tokens");
-    let cache_creation_tokens = token_u64(tokens_object, "cache_creation_tokens");
-    let raw_cached_tokens =
-        token_u64(tokens_object, "cached_tokens").max(token_u64(tokens_object, "cache_tokens"));
-    let normalized_tokens = normalize_keeper_tokens(
-        &executor_type,
-        &provider,
-        &auth_type,
-        KeeperTokenValues {
-            input: token_u64(tokens_object, "input_tokens"),
-            output: token_u64(tokens_object, "output_tokens"),
-            reasoning: token_u64(tokens_object, "reasoning_tokens"),
-            cached: raw_cached_tokens,
-            cache_read: raw_cache_read_tokens,
-            cache_read_present,
-            cache_creation: cache_creation_tokens,
-            total: token_u64(tokens_object, "total_tokens"),
-            clamped: ClampedTokenFields {
-                input: token_was_negative(tokens_object, "input_tokens"),
-                output: token_was_negative(tokens_object, "output_tokens"),
-                reasoning: token_was_negative(tokens_object, "reasoning_tokens"),
-                cached: token_was_negative(tokens_object, "cached_tokens")
-                    || token_was_negative(tokens_object, "cache_tokens"),
-                cache_read: token_was_negative(tokens_object, "cache_read_tokens"),
-                cache_creation: token_was_negative(tokens_object, "cache_creation_tokens"),
-                total: token_was_negative(tokens_object, "total_tokens"),
+    let normalized_tokens = parse_token_breakdown(object).unwrap_or_else(|| {
+        let cache_read_present = tokens_object
+            .and_then(|tokens| {
+                tokens
+                    .get("cache_read_tokens_present")
+                    .and_then(Value::as_bool)
+                    .or_else(|| Some(tokens.get("cache_read_tokens").is_some()))
+            })
+            .unwrap_or(false);
+        let raw_cache_read_tokens = token_u64(tokens_object, "cache_read_tokens");
+        let cache_creation_tokens = token_u64(tokens_object, "cache_creation_tokens");
+        let raw_cached_tokens =
+            token_u64(tokens_object, "cached_tokens").max(token_u64(tokens_object, "cache_tokens"));
+        normalize_keeper_tokens(
+            &executor_type,
+            &provider,
+            &auth_type,
+            KeeperTokenValues {
+                input: token_u64(tokens_object, "input_tokens"),
+                output: token_u64(tokens_object, "output_tokens"),
+                reasoning: token_u64(tokens_object, "reasoning_tokens"),
+                cached: raw_cached_tokens,
+                cache_read: raw_cache_read_tokens,
+                cache_read_present,
+                cache_creation: cache_creation_tokens,
+                total: token_u64(tokens_object, "total_tokens"),
+                clamped: ClampedTokenFields {
+                    input: token_was_negative(tokens_object, "input_tokens"),
+                    output: token_was_negative(tokens_object, "output_tokens"),
+                    reasoning: token_was_negative(tokens_object, "reasoning_tokens"),
+                    cached: token_was_negative(tokens_object, "cached_tokens")
+                        || token_was_negative(tokens_object, "cache_tokens"),
+                    cache_read: token_was_negative(tokens_object, "cache_read_tokens"),
+                    cache_creation: token_was_negative(tokens_object, "cache_creation_tokens"),
+                    total: token_was_negative(tokens_object, "total_tokens"),
+                },
             },
-        },
-    );
+        )
+    });
     let tokens = UsageTokenStats {
         input_tokens: normalized_tokens.input,
         output_tokens: normalized_tokens.output,
@@ -2984,6 +3112,8 @@ fn build_usage_filter(query: &UsageQuery) -> UsageSqlFilter {
                 }
                 _ => clauses.push("0 = 1".to_string()),
             }
+        } else if let Some(backend_spec) = upstream.strip_prefix("backend:") {
+            backend::push_backend_sql_filter(backend_spec, &mut clauses, &mut params);
         } else {
             clauses.push(format!("({USAGE_UPSTREAM_SQL}) = ?"));
             params.push(SqlValue::Text(upstream.to_string()));
@@ -3036,13 +3166,181 @@ pub(crate) fn get_usage_collector_status(
 }
 
 #[tauri::command]
-pub(crate) async fn get_usage_overview(query: UsageQuery) -> Result<UsageOverview, String> {
-    run_usage_task(move || load_usage_overview(&open_usage_database()?, &query)).await
+pub(crate) async fn get_usage_overview(
+    query: UsageQuery,
+    gui_config_state: tauri::State<'_, GuiConfigState>,
+) -> Result<UsageOverview, String> {
+    let config = gui_config_state.snapshot()?;
+    run_usage_task(move || {
+        let connection = open_usage_database()?;
+        let cached_sources = sources::load_cached(&connection, &config);
+        load_usage_overview_with_sources(&connection, &query, &cached_sources)
+    })
+    .await
 }
 
+#[cfg(test)]
 fn load_usage_overview(
     connection: &Connection,
     query: &UsageQuery,
+) -> Result<UsageOverview, String> {
+    load_usage_overview_with_sources(connection, query, &HashMap::new())
+}
+
+fn load_usage_cache_backends(
+    connection: &Connection,
+    filter: &UsageSqlFilter,
+    sources: &HashMap<String, sources::Source>,
+) -> Result<Vec<UsageCacheBackend>, String> {
+    let sql = format!(
+        r#"
+        SELECT
+            TRIM(provider),
+            TRIM(model),
+            TRIM(auth_index),
+            COUNT(*),
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(cache_read_tokens), 0),
+            COALESCE(SUM(cache_creation_tokens), 0)
+        FROM usage_events{}
+        GROUP BY 1, 2, 3
+        "#,
+        filter.clause
+    );
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| format!("Failed to prepare cache backend aggregation query: {error}"))?;
+    let rows = statement
+        .query_map(params_from_iter(filter.params.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                from_sql_i64(row.get(3)?),
+                from_sql_i64(row.get(4)?),
+                from_sql_i64(row.get(5)?),
+                from_sql_i64(row.get(6)?),
+            ))
+        })
+        .map_err(|error| format!("Failed to query cache backend breakdown: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read cache backend breakdown: {error}"))?;
+
+    struct BackendAccum {
+        keys: Vec<String>,
+        label: String,
+        provider: String,
+        namespace: Option<String>,
+        requests: u64,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_creation_tokens: u64,
+    }
+
+    let mut groups: HashMap<String, BackendAccum> = HashMap::new();
+    for (provider, model, auth_index, requests, input_tokens, cache_read_tokens, cache_creation_tokens) in rows {
+        let identity = backend::resolve_backend(&provider, &model, &auth_index, sources);
+        // Merge multi-relay auth keys that share an identical resolved label so
+        // users with multiple keys for one relay see a single backend entry.
+        let group_id = if identity.key.starts_with("auth:") {
+            format!("relay:{}:{}", identity.provider, identity.label)
+        } else {
+            identity.key.clone()
+        };
+        let entry = groups.entry(group_id).or_insert_with(|| BackendAccum {
+            keys: Vec::new(),
+            label: identity.label.clone(),
+            provider: identity.provider.clone(),
+            namespace: identity.namespace.clone(),
+            requests: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        });
+        entry.keys.push(identity.key);
+        entry.requests = entry.requests.saturating_add(requests);
+        entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+        entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read_tokens);
+        entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(cache_creation_tokens);
+    }
+
+    let mut raw_entries: Vec<(String, String, String, Option<String>, u64, u64, u64, u64)> = groups
+        .into_values()
+        .map(|accum| {
+            let key = if accum.keys.iter().all(|k| k.starts_with("auth:")) {
+                backend::merge_same_label_auth_keys(&accum.keys)
+            } else {
+                accum.keys.into_iter().next().unwrap_or_default()
+            };
+            (
+                key,
+                accum.label,
+                accum.provider,
+                accum.namespace,
+                accum.requests,
+                accum.input_tokens,
+                accum.cache_read_tokens,
+                accum.cache_creation_tokens,
+            )
+        })
+        .collect();
+
+    let mut label_tuples: Vec<(String, String, String, Option<String>)> = raw_entries
+        .iter()
+        .map(|(key, label, provider, ns, ..)| (key.clone(), label.clone(), provider.clone(), ns.clone()))
+        .collect();
+    backend::disambiguate_labels(&mut label_tuples);
+    for (entry, (_, label, _, _)) in raw_entries.iter_mut().zip(label_tuples.into_iter()) {
+        entry.1 = label;
+    }
+
+    let mut backends: Vec<UsageCacheBackend> = raw_entries
+        .into_iter()
+        .map(
+            |(key, label, provider, _, requests, input_tokens, cache_read_tokens, cache_creation_tokens)| {
+                let uncached_input_tokens = input_tokens
+                    .saturating_sub(cache_read_tokens)
+                    .saturating_sub(cache_creation_tokens);
+                let cache_hit_rate = if input_tokens > 0 {
+                    (cache_read_tokens as f64 / input_tokens as f64).min(1.0)
+                } else {
+                    0.0
+                };
+                let cache_write_rate = if input_tokens > 0 {
+                    (cache_creation_tokens as f64 / input_tokens as f64).min(1.0)
+                } else {
+                    0.0
+                };
+                UsageCacheBackend {
+                    key,
+                    label,
+                    provider,
+                    requests,
+                    input_tokens,
+                    cache_read_tokens,
+                    cache_creation_tokens,
+                    uncached_input_tokens,
+                    cache_hit_rate,
+                    cache_write_rate,
+                }
+            },
+        )
+        .collect();
+
+    backends.sort_by(|left, right| {
+        right
+            .input_tokens
+            .cmp(&left.input_tokens)
+            .then_with(|| right.requests.cmp(&left.requests))
+            .then_with(|| left.label.cmp(&right.label))
+    });
+    Ok(backends)
+}
+
+fn load_usage_overview_with_sources(
+    connection: &Connection,
+    query: &UsageQuery,
+    sources: &HashMap<String, sources::Source>,
 ) -> Result<UsageOverview, String> {
     let filter = build_usage_filter(query);
     let summary_sql = format!(
@@ -3189,6 +3487,8 @@ fn load_usage_overview(
         })
         .collect::<Vec<_>>();
 
+    let cache_backends = load_usage_cache_backends(connection, &filter, sources)?;
+
     let mut overview = UsageOverview {
         total_requests: from_sql_i64(summary.0),
         success_count: from_sql_i64(summary.1),
@@ -3203,6 +3503,7 @@ fn load_usage_overview(
         estimated_cost,
         priced_requests,
         timeline,
+        cache_backends,
         ..UsageOverview::default()
     };
     if overview.total_requests > 0 {
@@ -4306,25 +4607,87 @@ fn usage_upstream_label(config: &GuiConfigFile, provider: &str, source: &str, _a
 
 fn load_usage_upstreams(connection: &Connection, query: &UsageQuery, config: &GuiConfigFile) -> Result<Vec<UsageUpstream>, String> {
     let filter = build_usage_filter(query);
-    let sql = format!("SELECT {USAGE_UPSTREAM_SQL}, MAX(provider), MAX(source), MAX(TRIM(auth_index)), COUNT(*), SUM(CASE WHEN failed != 0 AND canceled = 0 THEN 1 ELSE 0 END), SUM(total_tokens) FROM usage_events{} GROUP BY 1 ORDER BY 7 DESC, 1", filter.clause);
+    let sql = format!(
+        "SELECT TRIM(auth_index), TRIM(provider), TRIM(model), MAX(source), COUNT(*), SUM(CASE WHEN failed != 0 AND canceled = 0 THEN 1 ELSE 0 END), SUM(total_tokens) FROM usage_events{} GROUP BY 1, 2, 3",
+        filter.clause
+    );
     let mut statement = connection.prepare(&sql).map_err(|error| format!("Failed to prepare upstream query: {error}"))?;
-    let rows = statement.query_map(params_from_iter(filter.params.iter()), |row| {
-        let provider: String = row.get(1)?;
-        let source: String = row.get(2)?;
-        let auth_index: String = row.get(3)?;
-        Ok(UsageUpstream {
-            category: UsageCategory {
-                key: row.get(0)?,
-                label: usage_upstream_label(config, &provider, &source, &auth_index),
-                requests: from_sql_i64(row.get(4)?),
-                failures: from_sql_i64(row.get(5)?),
-                tokens: from_sql_i64(row.get(6)?),
-            },
-            provider,
-            is_default: auth_index.trim().is_empty(),
+    let rows = statement
+        .query_map(params_from_iter(filter.params.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                from_sql_i64(row.get(4)?),
+                from_sql_i64(row.get(5)?),
+                from_sql_i64(row.get(6)?),
+            ))
         })
-    }).map_err(|error| format!("Failed to query upstreams: {error}"))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|error| format!("Failed to read upstreams: {error}"))
+        .map_err(|error| format!("Failed to query upstreams: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read upstreams: {error}"))?;
+
+    let mut grouped: HashMap<String, (UsageUpstream, Option<String>)> = HashMap::new();
+    for (auth_index, provider, model, source, requests, failures, tokens) in rows {
+        let (key, label, is_default, namespace) = if !auth_index.is_empty() {
+            (
+                format!("auth:{auth_index}"),
+                usage_upstream_label(config, &provider, &source, &auth_index),
+                false,
+                None,
+            )
+        } else {
+            let identity = backend::resolve_unauthenticated_backend(&provider, &model);
+            (identity.key, identity.label, true, identity.namespace)
+        };
+        let entry = grouped.entry(key.clone()).or_insert_with(|| {
+            (
+                UsageUpstream {
+                    category: UsageCategory {
+                        key,
+                        label,
+                        requests: 0,
+                        failures: 0,
+                        tokens: 0,
+                    },
+                    provider: provider.clone(),
+                    is_default,
+                },
+                namespace,
+            )
+        });
+        entry.0.category.requests = entry.0.category.requests.saturating_add(requests);
+        entry.0.category.failures = entry.0.category.failures.saturating_add(failures);
+        entry.0.category.tokens = entry.0.category.tokens.saturating_add(tokens);
+    }
+
+    let mut entries: Vec<(UsageUpstream, Option<String>)> = grouped.into_values().collect();
+    let mut disambig: Vec<(String, String, String, Option<String>)> = entries
+        .iter()
+        .map(|(upstream, ns)| {
+            (
+                upstream.category.key.clone(),
+                upstream.category.label.clone(),
+                upstream.provider.clone(),
+                ns.clone(),
+            )
+        })
+        .collect();
+    backend::disambiguate_labels(&mut disambig);
+    for ((upstream, _), (_, label, _, _)) in entries.iter_mut().zip(disambig.into_iter()) {
+        upstream.category.label = label;
+    }
+
+    let mut upstreams: Vec<UsageUpstream> = entries.into_iter().map(|(upstream, _)| upstream).collect();
+    upstreams.sort_by(|left, right| {
+        right
+            .category
+            .tokens
+            .cmp(&left.category.tokens)
+            .then_with(|| left.category.key.cmp(&right.category.key))
+    });
+    Ok(upstreams)
 }
 
 fn sorted_usage_categories(categories: HashMap<String, UsageCategory>) -> Vec<UsageCategory> {
@@ -7632,5 +7995,275 @@ mod tests {
         assert_eq!(cost_for_price("gpt-6-sol", "", &tokens, &price), 0.0);
         drop(connection);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn normalizes_plugin_v2_token_breakdown_and_avoids_write_only_fake_hits() {
+        let config = GuiConfigFile::default();
+        let warm = normalize_usage_record(
+            serde_json::json!({
+                "request_id": "ark-warm",
+                "provider": "byteproxy",
+                "executor_type": "unknown",
+                "auth_type": "unknown",
+                "endpoint": "POST /v1/messages",
+                "model": "ark_gpt-6.2-sol",
+                "alias": "fable",
+                "tokens": {
+                    "input_tokens": 1313,
+                    "output_tokens": 51,
+                    "reasoning_tokens": 0,
+                    "cached_tokens": 22786,
+                    "cache_read_tokens": 22786,
+                    "cache_read_tokens_present": true,
+                    "cache_creation_tokens": 59,
+                    "total_tokens": 24209
+                },
+                "token_breakdown": {
+                    "schema_version": 2,
+                    "quality": "complete",
+                    "total_tokens": 24209,
+                    "input": {
+                        "total_tokens": 24158,
+                        "uncached_tokens": 1313,
+                        "cache_read_tokens": 22786,
+                        "cache_write_tokens": 59
+                    },
+                    "output": {
+                        "total_tokens": 51,
+                        "non_reasoning_tokens": 51,
+                        "reasoning_tokens": 0
+                    }
+                }
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(warm.tokens.input_tokens, 24158);
+        assert_eq!(warm.tokens.cache_read_tokens, 22786);
+        assert_eq!(warm.tokens.cache_creation_tokens, 59);
+        assert_eq!(warm.tokens.output_tokens, 51);
+        assert_eq!(warm.tokens.total_tokens, 24209);
+
+        let cold = normalize_usage_record(
+            serde_json::json!({
+                "request_id": "ark-cold",
+                "provider": "byteproxy",
+                "executor_type": "unknown",
+                "auth_type": "unknown",
+                "endpoint": "POST /v1/messages",
+                "model": "ark_gpt-6.2-sol",
+                "alias": "fable",
+                "tokens": {
+                    "input_tokens": 112606,
+                    "output_tokens": 251,
+                    "reasoning_tokens": 0,
+                    "cached_tokens": 54600,
+                    "cache_read_tokens": 0,
+                    "cache_read_tokens_present": true,
+                    "cache_creation_tokens": 54600,
+                    "total_tokens": 167457
+                },
+                "token_breakdown": {
+                    "schema_version": 2,
+                    "quality": "complete",
+                    "total_tokens": 167457,
+                    "input": {
+                        "total_tokens": 167206,
+                        "uncached_tokens": 112606,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 54600
+                    },
+                    "output": {
+                        "total_tokens": 251,
+                        "non_reasoning_tokens": 251,
+                        "reasoning_tokens": 0
+                    }
+                }
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(cold.tokens.input_tokens, 167206);
+        assert_eq!(cold.tokens.cache_read_tokens, 0);
+        assert_eq!(cold.tokens.cache_creation_tokens, 54600);
+        assert_eq!(cold.tokens.total_tokens, 167457);
+    }
+
+    #[test]
+    fn repairs_non_inclusive_and_fake_cache_hits_across_all_providers_idempotently() {
+        let root = test_root("universal-cache-repair");
+        let connection = open_test_database(&root);
+        // 1) Plugin gateway warm hit where cache_read > input_tokens
+        connection
+            .execute(
+                r#"INSERT INTO usage_events (
+                    event_key, timestamp, timestamp_ms, local_hour, provider, model,
+                    executor_type, endpoint, input_tokens, output_tokens, cached_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_tokens, created_at
+                ) VALUES ('bp-warm', '2026-12-23T01:00:00Z', 1, '2026-12-23-01',
+                          'byteproxy', 'llmbox_gemini-4-neon', 'unknown', 'POST /v1/messages',
+                          7783, 7513, 125972, 125972, 0, 141268, '2026-12-23T01:00:00Z')"#,
+                [],
+            )
+            .unwrap();
+        // 2) Plugin gateway warm hit where cache_read <= input_tokens (caught by algebraic total check!)
+        connection
+            .execute(
+                r#"INSERT INTO usage_events (
+                    event_key, timestamp, timestamp_ms, local_hour, provider, model,
+                    executor_type, endpoint, input_tokens, output_tokens, cached_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_tokens, created_at
+                ) VALUES ('bp-small-cache', '2026-12-23T01:01:00Z', 2, '2026-12-23-01',
+                          'byteproxy', 'llmbox_gemini-4-neon', 'unknown', 'POST /v1/messages',
+                          10000, 500, 3000, 3000, 1000, 14500, '2026-12-23T01:01:00Z')"#,
+                [],
+            )
+            .unwrap();
+        // 3) Write-only cold turn polluted by legacy cached -> cache_read backfill
+        connection
+            .execute(
+                r#"INSERT INTO usage_events (
+                    event_key, timestamp, timestamp_ms, local_hour, provider, model,
+                    executor_type, endpoint, input_tokens, output_tokens, cached_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_tokens, created_at
+                ) VALUES ('ark-fake-hit', '2026-12-23T01:02:00Z', 3, '2026-12-23-01',
+                          'byteproxy', 'ark_gpt-6.2-sol', 'unknown', 'POST /v1/messages',
+                          112606, 251, 54600, 54600, 54600, 167457, '2026-12-23T01:02:00Z')"#,
+                [],
+            )
+            .unwrap();
+        // 4) Already-canonical Responses record (must NOT be touched!)
+        connection
+            .execute(
+                r#"INSERT INTO usage_events (
+                    event_key, timestamp, timestamp_ms, local_hour, provider, model,
+                    executor_type, endpoint, input_tokens, output_tokens, cached_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_tokens, created_at
+                ) VALUES ('bp-responses-ok', '2026-12-23T01:03:00Z', 4, '2026-12-23-01',
+                          'byteproxy', 'llmbox_gpt-5.4', 'unknown', 'POST /v1/responses',
+                          10000, 500, 6000, 6000, 0, 10500, '2026-12-23T01:03:00Z')"#,
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let result = repair_usage_cache_records_at(&root).unwrap();
+        assert_eq!(result.scanned, 3);
+        assert_eq!(result.repaired, 3);
+        assert_eq!(result.deleted, 0);
+
+        let connection = open_usage_database_at(&root).unwrap();
+        let fetch = |key: &str| -> (i64, i64, i64, i64) {
+            connection
+                .query_row(
+                    "SELECT input_tokens, cache_read_tokens, cache_creation_tokens, total_tokens FROM usage_events WHERE event_key = ?1",
+                    params![key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(fetch("bp-warm"), (133755, 125972, 0, 141268));
+        assert_eq!(fetch("bp-small-cache"), (14000, 3000, 1000, 14500));
+        assert_eq!(fetch("ark-fake-hit"), (167206, 0, 54600, 167457));
+        assert_eq!(fetch("bp-responses-ok"), (10000, 6000, 0, 10500));
+        drop(connection);
+
+        // Second pass must be a no-op
+        let second = repair_usage_cache_records_at(&root).unwrap();
+        assert_eq!(second.scanned, 0);
+        assert_eq!(second.repaired, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overview_and_filters_break_down_cache_hit_rates_by_backend_and_overall() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_usage_schema(&connection).unwrap();
+        let config = GuiConfigFile::default();
+
+        let make = |id: &str, provider: &str, model: &str, alias: &str, auth: &str, input: u64, read: u64, write: u64| {
+            let mut record = sample_record(id, "2026-12-23T02:00:00Z", model);
+            record.provider = provider.to_string();
+            record.alias = alias.to_string();
+            record.auth_index = auth.to_string();
+            record.auth_type = if auth.is_empty() { "unknown".to_string() } else { "oauth".to_string() };
+            record.tokens.input_tokens = input;
+            record.tokens.cache_read_tokens = read;
+            record.tokens.cache_creation_tokens = write;
+            record.tokens.output_tokens = 100;
+            record.tokens.total_tokens = input + 100;
+            record
+        };
+
+        let records = vec![
+            make("r1", "byteproxy", "llmbox_gemini-4-neon", "opus", "", 1000, 800, 50),
+            make("r2", "byteproxy", "ark_gpt-6.2-sol", "fable", "", 500, 100, 200),
+            make("r3", "byteproxy", "trae_deepseek-v4-flash", "haiku", "", 400, 0, 0),
+            make("r4", "byteproxy", "deepseek-v4.1-flash", "", "", 200, 100, 0),
+            make("r5", "antigravity", "claude-opus-4-6", "", "ag-auth", 300, 30, 0),
+        ];
+        insert_usage_records(&mut connection, &records).unwrap();
+
+        let overview = load_usage_overview(&connection, &UsageQuery::default()).unwrap();
+        assert_eq!(overview.total_requests, 5);
+        assert_eq!(overview.input_tokens, 2400);
+        assert_eq!(overview.cache_read_tokens, 1030);
+        assert!((overview.cache_hit_rate - (1030.0 / 2400.0)).abs() < 1e-9);
+        assert_eq!(overview.cache_backends.len(), 5);
+        assert_eq!(overview.cache_backends[0].label, "LLMBox");
+        assert!((overview.cache_backends[0].cache_hit_rate - 0.8).abs() < 1e-9);
+        assert_eq!(overview.cache_backends[1].label, "Ark");
+        assert!((overview.cache_backends[1].cache_hit_rate - 0.2).abs() < 1e-9);
+        assert!((overview.cache_backends[1].cache_write_rate - 0.4).abs() < 1e-9);
+        assert_eq!(overview.cache_backends[2].label, "TRAE");
+        assert_eq!(overview.cache_backends[2].cache_hit_rate, 0.0);
+        assert_eq!(overview.cache_backends[3].label, "Antigravity");
+        assert!((overview.cache_backends[3].cache_hit_rate - 0.1).abs() < 1e-9);
+        assert_eq!(overview.cache_backends[4].label, "ByteProxy");
+        assert!((overview.cache_backends[4].cache_hit_rate - 0.5).abs() < 1e-9);
+
+        // Totals across backends reconcile 100% with overall overview
+        assert_eq!(
+            overview.cache_backends.iter().map(|b| b.input_tokens).sum::<u64>(),
+            overview.input_tokens
+        );
+        assert_eq!(
+            overview.cache_backends.iter().map(|b| b.cache_read_tokens).sum::<u64>(),
+            overview.cache_read_tokens
+        );
+
+        // Filtering by each backend key selects ONLY that backend across overview & events
+        for backend in &overview.cache_backends {
+            let query = UsageQuery {
+                upstream: Some(backend.key.clone()),
+                ..Default::default()
+            };
+            let filtered = load_usage_overview(&connection, &query).unwrap();
+            assert_eq!(filtered.total_requests, backend.requests, "backend {}", backend.key);
+            assert_eq!(filtered.input_tokens, backend.input_tokens, "backend {}", backend.key);
+            assert_eq!(filtered.cache_read_tokens, backend.cache_read_tokens, "backend {}", backend.key);
+            let events = load_usage_events(&connection, &query, &config).unwrap();
+            assert_eq!(events.total as u64, backend.requests, "events {}", backend.key);
+        }
+
+        // Unauthenticated plugin backends survive sources::apply_analysis alongside active auth sources
+        let mut analysis = load_usage_analysis(&connection, &UsageQuery::default(), &config).unwrap();
+        let mut registry = HashMap::new();
+        registry.insert(
+            "ag-auth".to_string(),
+            serde_json::from_value(serde_json::json!({"label":"Work AG","provider":"antigravity"})).unwrap(),
+        );
+        sources::apply_analysis(&mut analysis, &registry);
+        let upstream_labels: HashSet<&str> = analysis
+            .upstreams
+            .iter()
+            .map(|u| u.category.label.as_str())
+            .collect();
+        assert!(upstream_labels.contains("LLMBox"));
+        assert!(upstream_labels.contains("Ark"));
+        assert!(upstream_labels.contains("TRAE"));
+        assert!(upstream_labels.contains("ByteProxy"));
+        assert!(upstream_labels.contains("Work AG"));
     }
 }

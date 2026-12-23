@@ -38,9 +38,7 @@ describe('localized release notes publication', () => {
     await writeFile(join(directory, 'en.md'), ' \n');
     const notes = await resolveReleaseNotes({ root, tag: 'v1.2.3' });
     expect(notes).toEqual({ 'zh-CN': '## 新增\n\n- 中文独有正文。\n' });
-    const englishSection = releaseNotesBody(notes).split('# English\n\n')[1].split('\n\n---\n\n')[0].trim();
-    expect(englishSection).toBe('Release notes for this version are not available in English.');
-    expect(englishSection).not.toContain('中文独有正文');
+    expect(releaseNotesBody(notes)).toBe('## 新增\n\n- 中文独有正文。\n');
   }));
 
   test('missing versions and legacy flat files produce no translations', () => withNotesRoot(async (root) => {

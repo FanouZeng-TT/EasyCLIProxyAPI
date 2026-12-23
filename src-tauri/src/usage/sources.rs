@@ -9,6 +9,12 @@ pub(super) struct Source {
     provider: String,
 }
 
+impl Source {
+    pub(super) fn label(&self) -> &str {
+        &self.label
+    }
+}
+
 pub(super) struct Snapshot {
     scope: String,
     oauth: Option<HashMap<String, Source>>,
@@ -322,8 +328,31 @@ pub(super) fn resolve(
     Ok(result)
 }
 
+pub(super) fn load_cached(connection: &Connection, config: &GuiConfigFile) -> HashMap<String, Source> {
+    let scope = hash_text(&management_endpoint(config, "").unwrap_or_default());
+    let mut result = HashMap::new();
+    for kind in ["oauth", "providers"] {
+        let payload: Option<String> = connection
+            .query_row(
+                "SELECT payload FROM usage_source_snapshots WHERE scope=?1 AND kind=?2",
+                params![scope, kind],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(entries) = payload.and_then(|value| serde_json::from_str::<HashMap<String, Source>>(&value).ok()) {
+            result.extend(entries);
+        }
+    }
+    result
+}
+
 pub(super) fn apply_analysis(analysis: &mut UsageAnalysis, sources: &HashMap<String, Source>) {
     analysis.upstreams.retain_mut(|entry| {
+        if entry.category.key.starts_with("backend:") {
+            return true;
+        }
         let Some(source) = entry
             .category
             .key
@@ -338,10 +367,12 @@ pub(super) fn apply_analysis(analysis: &mut UsageAnalysis, sources: &HashMap<Str
     });
     let mut groups: BTreeMap<String, Vec<UsageUpstream>> = BTreeMap::new();
     for entry in std::mem::take(&mut analysis.upstreams) {
-        groups
-            .entry(entry.category.label.clone())
-            .or_default()
-            .push(entry);
+        let group_key = if entry.category.key.starts_with("backend:") {
+            format!("backend-key:{}", entry.category.key)
+        } else {
+            format!("auth-label:{}", entry.category.label)
+        };
+        groups.entry(group_key).or_default().push(entry);
     }
     analysis.upstreams = groups
         .into_values()
@@ -382,6 +413,8 @@ pub(super) fn apply_events(
             source.label.clone()
         } else if record.auth_type == "oauth" {
             usage_source_display(config, &record.provider, &record.source)
+        } else if record.auth_index.trim().is_empty() {
+            backend::resolve_unauthenticated_backend(&record.provider, &record.model).label
         } else {
             record.provider.clone()
         };

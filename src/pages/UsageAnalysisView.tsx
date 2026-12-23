@@ -1,6 +1,7 @@
 import { EmptyState } from '../components/EmptyState';
 import { SegmentedControl } from '../components/SegmentedControl';
-import type { UsageAnalysis, UsageCategory } from '../services/usage';
+import { UsageCacheAnalysisCard } from '../components/UsageCacheBreakdown';
+import type { UsageAnalysis, UsageCacheBackend, UsageCategory } from '../services/usage';
 import { useState, type CSSProperties } from 'react';
 import { BarChart3, CheckCircle2, ChevronDown, ChevronUp } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -19,6 +20,11 @@ type AnalysisOverview = {
   successCount: number;
   failureCount: number;
   canceledCount: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  cacheHitRate: number;
+  cacheBackends?: UsageCacheBackend[];
   timeline: UsageTimelinePoint[];
 };
 
@@ -26,10 +32,12 @@ const MODEL_COLORS = ['#528bdf', '#8870d8', '#2aa88b', '#e5a136', '#d579a6'];
 const sum = (items: UsageCategory[], metric: 'tokens' | 'requests' | 'failures') =>
   items.reduce((total, item) => total + item[metric], 0);
 
-export function UsageAnalysisView({ analysis, overview, range }: {
+export function UsageAnalysisView({ analysis, overview, range, activeBackendKey = '', onSelectBackend }: {
   analysis: UsageAnalysis;
   overview: AnalysisOverview | null;
   range: { start?: string; end?: string };
+  activeBackendKey?: string;
+  onSelectBackend?: (key: string) => void;
 }) {
   const { t } = useI18n();
   if (!overview?.totalRequests) {
@@ -41,6 +49,13 @@ export function UsageAnalysisView({ analysis, overview, range }: {
         <ModelComparison models={analysis.models} />
         <RequestResults overview={overview} models={analysis.models} />
       </div>
+      {overview.cacheBackends && overview.cacheBackends.length > 0 ? (
+        <UsageCacheAnalysisCard
+          overview={overview}
+          activeBackendKey={activeBackendKey}
+          onSelectBackend={onSelectBackend}
+        />
+      ) : null}
       <UsageActivityChart timeline={overview.timeline} range={range} />
       <section className="surface-card usage-analysis-context">
         <CategorySummary title={t('usage.analysis.sources')} items={analysis.upstreams ?? []} />

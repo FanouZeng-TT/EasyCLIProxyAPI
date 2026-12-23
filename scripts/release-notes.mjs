@@ -50,6 +50,12 @@ export function validateReleaseNotes(notes) {
 
 export function releaseNotesBody(notes) {
   validateReleaseNotes(notes);
+  const authored = ['zh-CN', 'en']
+    .map((locale) => releaseNotesLanguages.find((language) => language.locale === locale))
+    .filter(({ locale }) => Boolean(notes[locale]?.trim()));
+  if (authored.length === 1) {
+    return `${notes[authored[0].locale].trim()}\n`;
+  }
   const languages = ['en', 'zh-CN'].map((locale) => releaseNotesLanguages.find((language) => language.locale === locale));
   return `${languages.map(({ locale, label, missing }) => (
     `# ${label}\n\n${notes[locale]?.trim() || missing}`

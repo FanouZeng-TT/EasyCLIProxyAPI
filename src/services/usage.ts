@@ -97,6 +97,19 @@ export type UsageQuery = {
   page_size?: number;
 };
 
+export type UsageCacheBackend = {
+  key: string;
+  label: string;
+  provider: string;
+  requests: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  uncachedInputTokens: number;
+  cacheHitRate: number;
+  cacheWriteRate: number;
+};
+
 export type UsageOverview = {
   totalRequests: number;
   successCount: number;
@@ -118,6 +131,7 @@ export type UsageOverview = {
   estimatedCost: number;
   pricedRequests: number;
   timeline: TimelinePoint[];
+  cacheBackends?: UsageCacheBackend[];
 };
 
 export type TimelinePoint = UsageTimelinePoint;
