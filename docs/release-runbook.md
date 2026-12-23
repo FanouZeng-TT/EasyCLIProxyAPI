@@ -1,12 +1,17 @@
 # EasyCLIProxyAPI 发版手册与历史踩坑记录
 
-本仓库面向多平台便携包 + 客户端内建自动更新（Ed25519 签名清单）。以下记录历次发版（`v0.4.7`–`v0.4.12`）实测验证过的关键坑点与标准发版 SOP。
+本仓库面向 **macOS（aarch64 + amd64）与 Linux（aarch64 + amd64）共 4 个平台**的便携包 + 客户端内建自动更新（Ed25519 签名清单）；**不再构建和发布 Windows 版本**。以下记录历次发版（`v0.4.7`–`v0.4.12`）实测验证过的关键坑点与标准发版 SOP。
+
+## 发布平台范围（精简定版）
+
+- **保留**：`Darwin-aarch64`、`Darwin-amd64`、`Linux-aarch64`、`Linux-amd64`（4 个安装包）+ `portable-update-darwin-v2.json`、`portable-update-darwin.json`、`portable-update-linux.json`（3 份更新清单）。
+- **不再发布**：Windows（`windows-amd64` / `windows-aarch64`）已从 `.github/workflows/release.yml` 矩阵与清单循环中移除，减少 CI 分钟数消耗与账号风控风险。
 
 ## 历史踩坑清单
 
 1. **GitHub Actions Apple Silicon Runner 频繁排队超时 / 被取消**
-   - 现象：`v0.4.11` 连续尝试 `macos-15`、`macos-14`、`macos-26` 均在 `Build darwin-aarch64` 卡队列超时被取消，导致 `Publish GitHub release` 整段跳过（但其余 5 个平台 `darwin-amd64` / `linux-*` / `windows-*` 通常都能编完并留存 14 天 Artifact）。
-   - 规避：推 tag 触发全平台 CI 的同时，可在本机 Apple Silicon 2～3 分钟直接编译 `EasyCLIProxyAPI-v<ver>-Darwin-aarch64.tar.gz`。若云端 `darwin-aarch64` 卡死，直接下载云端其余 5 个平台包 + 本机 `Darwin-aarch64` 创建 Release，再跑 25 秒的 `Sign Release Manifests` 云端补签即可，无需死等 macOS 队列。
+   - 现象：`v0.4.11` 连续尝试 `macos-15`、`macos-14`、`macos-26` 均在 `Build darwin-aarch64` 卡队列超时被取消，导致 `Publish GitHub release` 整段跳过（但其余 3 个目标平台 `darwin-amd64` / `linux-amd64` / `linux-aarch64` 通常都能编完并留存 14 天 Artifact）。
+   - 规避：推 tag 触发 CI 的同时，可在本机 Apple Silicon 2 分钟直接编译 `EasyCLIProxyAPI-v<ver>-Darwin-aarch64.tar.gz`。若云端 `darwin-aarch64` 卡死，直接下载云端其余 3 个平台包 + 本机 `Darwin-aarch64` 创建 Release，再跑 25 秒的 `Sign Release Manifests` 云端补签即可，无需死等 macOS 队列。
 
 2. **自动更新签名私钥只在 GitHub Secrets，本机手动上传包必须补签清单**
    - 现象：本机未购 Apple 开发者证书，macOS 客户端自动更新依赖 `portable-update-darwin-v2.json` 内的 **Ed25519 签名**（私钥 `MACOS_UPDATE_ED25519_PRIVATE_KEY` 仅存在 GitHub Secrets，无法导出）。若仅手动上传 `.tar.gz` 而不补签清单，手动下载可用但软件内「检查更新 / 一键升级」检测不到或验签失败。
@@ -57,8 +62,8 @@ git checkout -b release/0.4.12
 git push -u origin release/0.4.12
 git tag v0.4.12 && git push origin v0.4.12
 
-# 5. 若 GitHub Actions 全 6 平台自动完成 -> 直接跳到第 6 步回验；
-#    若 darwin-aarch64 卡队列，则本机编译 + 拼齐云端 5 包 + 触发云端 25 秒补签：
+# 5. 若 GitHub Actions 4 平台（macOS×2 + Linux×2）自动完成 -> 直接跳到第 6 步回验；
+#    若 darwin-aarch64 卡队列，则本机编译 + 拼齐云端 3 包 + 触发云端 25 秒补签：
 bun install --frozen-lockfile
 bun tauri build --no-bundle
 node scripts/portable.mjs --binary src-tauri/target/release/cpa-gui \
@@ -69,7 +74,7 @@ app="src-tauri/target/release/bundle/macos/EasyCLIProxyAPI.app"
 test -s "$app/Contents/Resources/portable-app.json" && test -s "$app/Contents/Resources/core-version.txt"
 codesign --force --deep --sign - "$app" && codesign --verify --deep --strict "$app"
 COPYFILE_DISABLE=1 tar -czf EasyCLIProxyAPI-v0.4.12-Darwin-aarch64.tar.gz -C "$(dirname "$app")" "$(basename "$app")"
-# 上传全部 6 平台包后触发签名工作流：
+# 上传全部 4 平台包（macOS×2 + Linux×2）后触发签名工作流：
 gh workflow run sign-release-manifests.yml --repo FanouZeng-TT/EasyCLIProxyAPI --ref main -f release_tag=v0.4.12
 
 # 6. 线上回验客户端自动更新清单（版本号、SHA-256 与 Ed25519 签名）

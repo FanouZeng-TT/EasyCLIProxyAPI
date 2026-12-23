@@ -128,16 +128,6 @@ jobs:
             display_os: Darwin
             arch: aarch64
             suffix: dmg
-          - runner: windows-2025
-            os: windows
-            display_os: Windows
-            arch: amd64
-            suffix: zip
-          - runner: windows-11-arm
-            os: windows
-            display_os: Windows
-            arch: aarch64
-            suffix: zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -460,7 +450,7 @@ jobs:
             echo "Skipping portable update manifests for non-semver release tag: $RELEASE_TAG"
             exit 0
           fi
-          for platform in windows linux darwin; do
+          for platform in linux darwin; do
             node scripts/manifest.mjs \
               --directory artifacts \
               --platform "$platform" \
