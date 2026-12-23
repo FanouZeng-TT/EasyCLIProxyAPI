@@ -174,4 +174,30 @@ describe('跨平台便携更新清单', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test('allowPartial 模式允许仅对已存在的单架构生成并签名清单', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'easycli-manifest-partial-'));
+    const previousSigningKey = process.env.MACOS_UPDATE_ED25519_PRIVATE_KEY;
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    process.env.MACOS_UPDATE_ED25519_PRIVATE_KEY = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    try {
+      const payload = Buffer.from('darwin aarch64 only');
+      await writeFile(join(root, 'EasyCLIProxyAPI-v1.2.3-Darwin-aarch64.tar.gz'), payload);
+      const manifest = await generatePortableUpdateManifest({
+        directory: root,
+        platform: 'darwin',
+        repository: 'FanouZeng-TT/EasyCLIProxyAPI',
+        tag: 'v1.2.3',
+        allowPartial: true,
+      });
+      expect(Object.keys(manifest.assets)).toEqual(['darwin-aarch64']);
+      expect(
+        verify(null, payload, publicKey, Buffer.from(manifest.assets['darwin-aarch64'].signature, 'base64')),
+      ).toBe(true);
+    } finally {
+      if (previousSigningKey === undefined) delete process.env.MACOS_UPDATE_ED25519_PRIVATE_KEY;
+      else process.env.MACOS_UPDATE_ED25519_PRIVATE_KEY = previousSigningKey;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

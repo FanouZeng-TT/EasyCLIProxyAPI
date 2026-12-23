@@ -78,26 +78,27 @@ jobs:
           fi
 
           signed_any=false
-          for spec in "darwin:Darwin:${darwin_suffix}" "linux:Linux:tar.gz" "windows:Windows:zip"; do
+          for spec in "darwin:Darwin:${darwin_suffix}" "linux:Linux:tar.gz"; do
             IFS=':' read -r platform display suffix <<< "$spec"
             amd64_file="artifacts/EasyCLIProxyAPI-${RELEASE_TAG}-${display}-amd64.${suffix}"
             aarch64_file="artifacts/EasyCLIProxyAPI-${RELEASE_TAG}-${display}-aarch64.${suffix}"
-            if [[ -f "$amd64_file" && -f "$aarch64_file" ]]; then
+            if [[ -f "$amd64_file" || -f "$aarch64_file" ]]; then
               node scripts/manifest.mjs \
                 --directory artifacts \
                 --platform "$platform" \
                 --repository "${{ github.repository }}" \
                 --gitcode-repository "${{ vars.GITCODE_GUI_REPOSITORY }}" \
                 --tag "$RELEASE_TAG" \
-                --release-notes "$RUNNER_TEMP/easycli-release-notes.json"
+                --release-notes "$RUNNER_TEMP/easycli-release-notes.json" \
+                --allow-partial true
               signed_any=true
             else
-              echo "Skipping ${platform} manifest (missing pair: ${amd64_file} / ${aarch64_file})"
+              echo "Skipping ${platform} manifest (no archive found for ${amd64_file} or ${aarch64_file})"
             fi
           done
 
           if [[ "$signed_any" != "true" ]]; then
-            echo "::error::No complete platform archive pairs found in release ${RELEASE_TAG}"
+            echo "::error::No platform archives found in release ${RELEASE_TAG}"
             exit 1
           fi
           ls -lh artifacts/portable-update-*.json

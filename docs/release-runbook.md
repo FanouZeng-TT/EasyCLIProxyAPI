@@ -16,7 +16,7 @@
 2. **自动更新签名私钥只在 GitHub Secrets，本机手动上传包必须补签清单**
    - 现象：本机未购 Apple 开发者证书，macOS 客户端自动更新依赖 `portable-update-darwin-v2.json` 内的 **Ed25519 签名**（私钥 `MACOS_UPDATE_ED25519_PRIVATE_KEY` 仅存在 GitHub Secrets，无法导出）。若仅手动上传 `.tar.gz` 而不补签清单，手动下载可用但软件内「检查更新 / 一键升级」检测不到或验签失败。
    - 规避：统一通过 `.github/workflows/sign-release-manifests.yml`（运行在 `ubuntu-24.04`，秒启动、不编译代码，~25 秒完成）传入 `release_tag=vX.Y.Z` 生成并上传带签名的 `portable-update-*.json`。
-   - **注意**：`sign-release-manifests.yml` 要求同一平台的 `amd64` 与 `aarch64` **成对存在**于 Release 资产中才会生成该平台的更新清单；缺少任一架构都会跳过该平台清单。
+   - **单架构兜底（已支持 `--allow-partial true`）**：GitHub 免费账号的 `macos-15-intel` 和 `macos-26` 均可能在排队 15 分钟后被自动取消。`sign-release-manifests.yml` 已支持单架构补签：只要 Release 里有 `Darwin-aarch64`（本机编）和 `Linux` 双架构（云端 `ubuntu` 5 分钟必过），就能直接签出有效的 `portable-update-darwin-v2.json`（含 `darwin-aarch64`）和 `portable-update-linux.json`，客户端按本机架构查找并验签升级，彻底不再受 GitHub macOS Runner 排队影响。
 
 3. **更新说明文件必须随 Tag 提交且目录名严格匹配（以后只写中文）**
    - 现象：`scripts/release-notes.mjs` 与 `sign-release-manifests.yml` 会按 tag 读取 `docs/release-notes/vX.Y.Z/zh-CN.md`，不读取网页手改的 Release 正文。漏建文件会导致客户端内显示缺失提示。

@@ -33,6 +33,7 @@ export async function generatePortableUpdateManifest({
   tag: rawTag,
   publishedAt = new Date().toISOString(),
   releaseNotes,
+  allowPartial = false,
 }) {
   const resolvedDirectory = resolve(directory ?? 'artifacts');
   const platformSpecs = {
@@ -80,7 +81,14 @@ export async function generatePortableUpdateManifest({
   for (const arch of ['amd64', 'aarch64']) {
     const filename = `EasyCLIProxyAPI-${tag}-${platformSpec.display}-${arch}.${platformSpec.suffix}`;
     const path = join(resolvedDirectory, filename);
-    const [contents, metadata] = await Promise.all([readFile(path), stat(path)]);
+    let contents;
+    let metadata;
+    try {
+      [contents, metadata] = await Promise.all([readFile(path), stat(path)]);
+    } catch (error) {
+      if (allowPartial && error?.code === 'ENOENT') continue;
+      throw error;
+    }
     if (!metadata.isFile() || metadata.size === 0) {
       throw new Error(`Portable release asset is empty or not a file: ${filename}`);
     }
@@ -98,6 +106,9 @@ export async function generatePortableUpdateManifest({
       )];
     }
     assets[`${normalizedPlatform}-${arch}`] = asset;
+  }
+  if (Object.keys(assets).length === 0) {
+    throw new Error(`No portable release assets found for platform ${normalizedPlatform} in ${resolvedDirectory}`);
   }
 
   const manifest = {
@@ -134,6 +145,7 @@ async function main() {
   const releaseNotes = args.has('--release-notes')
     ? JSON.parse(await readFile(resolve(args.get('--release-notes')), 'utf8'))
     : undefined;
+  const allowPartial = args.get('--allow-partial') === 'true';
   let manifest;
   for (const output of outputs) {
     manifest = await generatePortableUpdateManifest({
@@ -145,6 +157,7 @@ async function main() {
       tag: args.get('--tag'),
       publishedAt,
       releaseNotes,
+      allowPartial,
     });
   }
   console.log(
