@@ -30,6 +30,12 @@
    - 本仓库自 `0.4.10` 起发版提交演进在 `release/0.4.x` 分支（`origin/main` 停在 `0.4.9` + 轻量签名 workflow）；切新版本分支请基于最新 `origin/release/0.4.x`，切勿误基于旧 `main` 覆盖。
    - 版本号唯一真相源为 `src-tauri/Cargo.toml`，必须用 `node scripts/set-version.mjs <X.Y.Z>` 同步更新 `Cargo.toml` 与 `Cargo.lock`（自动校验 `cargo metadata`），严禁只改半边。
 
+7. **GitHub Actions 账户级停用（`HTTP 422: Actions has been disabled for this repository`）**
+   - 现象：`v0.4.12` 推送 tag 后完全无 CI 触发，手动调用 `workflow_dispatch`（无论是 `release.yml` 还是 `sign-release-manifests.yml`）均报 `HTTP 422: Actions has been disabled for this repository`，即使仓库级 `actions/permissions` API 仍返回 `enabled: true`（通常是短时间内多次 6 平台矩阵构建触发了 GitHub 账户级风控或额度锁）。
+   - 规避：
+     - 未恢复 Actions 前，先本机编好 `Darwin-aarch64` 并以 `gh release create vX.Y.Z --latest=false` 发布，**不要**把无签名清单的版本设为 `Latest`，否则老版本客户端点击「检查更新」请求 `/releases/latest/download/portable-update-darwin-v2.json` 会报 404。
+     - 长期解法二选一：① 在 GitHub 网页 `Settings / Billing / Support` 解锁 Actions 后补跑 25 秒的 `Sign Release Manifests` 并勾选为 `Latest`；② 后续若希望彻底摆脱 GitHub Actions，可更换一对本机保管的 Ed25519 密钥（更新 `src-tauri/src/app_update.rs` 公钥，过一版手动升级后即可永久本机直接签发自动更新清单）。
+
 ---
 
 ## 标准发版流程（SOP）
